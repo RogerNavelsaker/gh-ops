@@ -358,12 +358,25 @@ fn get_failed_log_tail(slug: &str, run_id: u64, tail_lines: usize) -> String {
     match run_cmd("gh", &["run", "view", &id_str, "-R", slug, "--log-failed"], None) {
         Ok(out) => {
             let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
-            if lines.len() > tail_lines {
+            let err_lines: Vec<&str> = lines
+                .iter()
+                .copied()
+                .filter(|l| {
+                    let lower = l.to_lowercase();
+                    l.contains("##[error]") || lower.contains("error:") || lower.contains("fatal:")
+                })
+                .collect();
+            let selected = if !err_lines.is_empty() {
+                err_lines
+            } else {
+                lines
+            };
+            if selected.len() > tail_lines {
                 let mut res = vec!["..."];
-                res.extend_from_slice(&lines[lines.len() - tail_lines..]);
+                res.extend_from_slice(&selected[selected.len() - tail_lines..]);
                 res.join("\n")
             } else {
-                lines.join("\n")
+                selected.join("\n")
             }
         }
         Err(e) => format!("(failed to fetch logs: {e})"),
