@@ -30,6 +30,8 @@ enum Commands {
     PrAssess(PrAssessArgs),
     /// Parallel local git & remote hygiene audit across /workspace/<owner>/<repo>/<branch>.
     GitAudit(GitAuditArgs),
+    /// Parallel fetch & fast-forward pull across /workspace/<owner>/<repo>/<branch> (and optional --clone).
+    Sync(SyncArgs),
     /// Bundle PR metadata, failing checks, and review comments in one call.
     PrTriage(PrTriageArgs),
     /// Safely ship a PR: wait for checks (optional) and merge with merge/rebase (no squash).
@@ -144,6 +146,31 @@ struct GitAuditArgs {
     /// Only show repos with issues (dirty, ahead/behind, or upstream mismatch).
     #[arg(long)]
     issues_only: bool,
+    /// Parallel worker threads.
+    #[arg(short, long, default_value_t = 12)]
+    jobs: usize,
+    /// Output machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+    /// Disable ANSI colors.
+    #[arg(long)]
+    no_color: bool,
+}
+
+#[derive(ClapArgs, Debug)]
+struct SyncArgs {
+    /// Filter repos by owner (repeatable; required for --clone if not authenticated).
+    #[arg(short, long = "owner")]
+    owners: Vec<String>,
+    /// Glob pattern to filter owner/repo.
+    #[arg(short, long = "pattern")]
+    patterns: Vec<String>,
+    /// Also clone missing remote repos into /workspace/<owner>/<repo>/<default-branch>.
+    #[arg(long)]
+    clone: bool,
+    /// Show what would be synced/cloned without modifying anything.
+    #[arg(long)]
+    dry_run: bool,
     /// Parallel worker threads.
     #[arg(short, long, default_value_t = 12)]
     jobs: usize,
@@ -1026,12 +1053,144 @@ fn cmd_git_audit(args: GitAuditArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn cmd_sync(args: SyncArgs) -> ExitCode {
+    let mut targets = discover_local_repos(&args.owners, &args.patterns);
+    let mut missing_remote: Vec<RepoTarget> = Vec::new();
+
+    if args.clone {
+        let owners = if args.owners.is_empty() {
+            match run_cmd("gh", &["api", "user", "-q", ".login"], None) {
+                Ok(u) if !u.trim().is_empty() => vec![u.trim().to_string()],
+                _ => {
+                    eprintln!("error: --clone requires --owner or an authenticated `gh` user");
+                    return ExitCode::from(1);
+                }
+            }
+        } else {
+            args.owners.clone()
+        };
+        for (slug, t) in discover_remote_repos(&owners, &args.patterns) {
+            if !targets.contains_key(&slug) {
+                missing_remote.push(t);
+            } else if let Some(existing) = targets.get_mut(&slug) {
+                existing.default_branch = t.default_branch;
+            }
+        }
+    }
+
+    if targets.is_empty() && missing_remote.is_empty() {
+        eprintln!("No repositories matched.");
+        return ExitCode::from(1);
+    }
+
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(args.jobs.max(1)).build().unwrap();
+    let local_list: Vec<RepoTarget> = targets.into_values().collect();
+
+    let mut results: Vec<serde_json::Value> = pool.install(|| {
+        local_list
+            .par_iter()
+            .map(|t| {
+                let mut wt_results = Vec::new();
+                for path in &t.local_paths {
+                    let dirty = run_cmd("git", &["status", "--porcelain"], Some(path))
+                        .map(|o| !o.trim().is_empty())
+                        .unwrap_or(false);
+                    if dirty {
+                        wt_results.push(serde_json::json!({ "path": path.to_string_lossy(), "status": "skipped-dirty" }));
+                        continue;
+                    }
+                    if args.dry_run {
+                        wt_results.push(serde_json::json!({ "path": path.to_string_lossy(), "status": "would-sync" }));
+                        continue;
+                    }
+                    match run_cmd("git", &["pull", "--ff-only"], Some(path)) {
+                        Ok(out) => {
+                            let msg = out.lines().next().unwrap_or("ok").trim().to_string();
+                            wt_results.push(serde_json::json!({ "path": path.to_string_lossy(), "status": "synced", "detail": msg }));
+                        }
+                        Err(e) => {
+                            wt_results.push(serde_json::json!({ "path": path.to_string_lossy(), "status": "conflict-or-error", "detail": e }));
+                        }
+                    }
+                }
+                serde_json::json!({ "repo": t.slug, "worktrees": wt_results })
+            })
+            .collect()
+    });
+
+    if !missing_remote.is_empty() {
+        let clone_results: Vec<serde_json::Value> = pool.install(|| {
+            missing_remote
+                .par_iter()
+                .map(|t| {
+                    let branch = t.default_branch.as_deref().unwrap_or("main");
+                    let dest = Path::new(WORKSPACE_ROOT).join(&t.slug).join(branch);
+                    if args.dry_run {
+                        return serde_json::json!({
+                            "repo": t.slug,
+                            "worktrees": [{ "path": dest.to_string_lossy(), "status": "would-clone" }]
+                        });
+                    }
+                    if let Some(parent) = dest.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let url = format!("https://github.com/{}.git", t.slug);
+                    let dest_str = dest.to_string_lossy().into_owned();
+                    match run_cmd("git", &["clone", &url, &dest_str], None) {
+                        Ok(_) => serde_json::json!({
+                            "repo": t.slug,
+                            "worktrees": [{ "path": dest_str, "status": "cloned" }]
+                        }),
+                        Err(e) => serde_json::json!({
+                            "repo": t.slug,
+                            "worktrees": [{ "path": dest_str, "status": "clone-error", "detail": e }]
+                        }),
+                    }
+                })
+                .collect()
+        });
+        results.extend(clone_results);
+    }
+
+    let has_errors = results.iter().any(|r| {
+        r["worktrees"].as_array().map(|wts| {
+            wts.iter().any(|w| matches!(w["status"].as_str(), Some("conflict-or-error" | "clone-error")))
+        }).unwrap_or(false)
+    });
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&results).unwrap());
+    } else {
+        let use_color = std::io::stdout().is_terminal() && !args.no_color && env::var_os("NO_COLOR").is_none();
+        let c = Colors(use_color);
+        for r in &results {
+            let repo = r["repo"].as_str().unwrap_or("");
+            println!("{}", c.bold(repo));
+            if let Some(wts) = r["worktrees"].as_array() {
+                for w in wts {
+                    let st = w["status"].as_str().unwrap_or("?");
+                    let p = w["path"].as_str().unwrap_or("");
+                    let badge = match st {
+                        "synced" | "cloned" => c.green(st),
+                        "skipped-dirty" | "would-sync" | "would-clone" => c.yellow(st),
+                        _ => c.red(st),
+                    };
+                    println!("  [{badge}] {p}");
+                }
+            }
+        }
+    }
+
+    if has_errors { ExitCode::from(1) } else { ExitCode::SUCCESS }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Commands::Assess(args) => cmd_assess(args),
         Commands::PrAssess(args) => cmd_pr_assess(args),
         Commands::GitAudit(args) => cmd_git_audit(args),
+        Commands::Sync(args) => cmd_sync(args),
         Commands::PrTriage(args) => cmd_pr_triage(args),
         Commands::PrShip(args) => cmd_pr_ship(args),
     }
