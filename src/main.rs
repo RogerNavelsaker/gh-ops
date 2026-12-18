@@ -1,0 +1,798 @@
+use clap::{Args as ClapArgs, Parser, Subcommand};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+const WORKSPACE_ROOT: &str = "/workspace";
+const FAILED_CONCLUSIONS: &[&str] = &["failure", "timed_out", "startup_failure", "action_required"];
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "gh-ops",
+    version,
+    about = "Fast GitHub CLI companion for multi-repo CI assessment, PR triage, and safe PR shipping."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Assess multiple GitHub repos (local /workspace and remote) for failed CI runs, open PRs, and dirty worktrees.
+    Assess(AssessArgs),
+    /// Bundle PR metadata, failing checks, and review comments in one call.
+    PrTriage(PrTriageArgs),
+    /// Safely ship a PR: wait for checks (optional) and merge with merge/rebase (no squash).
+    PrShip(PrShipArgs),
+}
+
+#[derive(ClapArgs, Debug)]
+struct AssessArgs {
+    /// Explicit owner/repo slugs to assess.
+    repos: Vec<String>,
+
+    /// Filter local repos by owner, or list remote repos for this owner (repeatable).
+    #[arg(short, long = "owner")]
+    owners: Vec<String>,
+
+    /// Glob pattern to filter owner/repo (e.g. 'RogerNavelsaker/grove-*').
+    #[arg(short, long = "pattern")]
+    patterns: Vec<String>,
+
+    /// Discover repos remotely via `gh repo list` for --owner (or current gh user if --owner is omitted).
+    #[arg(long)]
+    remote: bool,
+
+    /// Discover repos locally under /workspace/<owner>/<repo>/<branch> (default when no repos/--remote given).
+    #[arg(long)]
+    local: bool,
+
+    /// Only show repositories with failed CI runs.
+    #[arg(short, long)]
+    failed_only: bool,
+
+    /// Number of recent CI runs to inspect per repo.
+    #[arg(short = 'n', long, default_value_t = 5)]
+    limit: usize,
+
+    /// Only inspect CI runs on this branch.
+    #[arg(short, long)]
+    branch: Option<String>,
+
+    /// Only inspect CI runs on each repo's default branch.
+    #[arg(short, long)]
+    default_branch: bool,
+
+    /// Also list open pull requests.
+    #[arg(long)]
+    prs: bool,
+
+    /// Also check local worktrees for uncommitted changes.
+    #[arg(long)]
+    git: bool,
+
+    /// Enable --prs and --git.
+    #[arg(long)]
+    all: bool,
+
+    /// Fetch tail of failed job logs for failed runs.
+    #[arg(short, long)]
+    logs: bool,
+
+    /// Max failed log lines to show per run.
+    #[arg(long, default_value_t = 20)]
+    log_lines: usize,
+
+    /// Parallel worker threads.
+    #[arg(short, long, default_value_t = 12)]
+    jobs: usize,
+
+    /// Output machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+
+    /// Disable ANSI colors.
+    #[arg(long)]
+    no_color: bool,
+}
+
+#[derive(ClapArgs, Debug)]
+struct PrTriageArgs {
+    /// Repository slug (owner/repo).
+    repo: String,
+    /// Pull request number.
+    pr: u64,
+    /// Output machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(ClapArgs, Debug)]
+struct PrShipArgs {
+    /// Repository slug (owner/repo).
+    repo: String,
+    /// Pull request number.
+    pr: u64,
+    /// Merge strategy: merge or rebase (never squash).
+    #[arg(long, default_value = "merge")]
+    strategy: String,
+    /// Wait for checks to finish before merging.
+    #[arg(long)]
+    watch: bool,
+    /// Delete branch after merge.
+    #[arg(long)]
+    delete_branch: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RepoTarget {
+    slug: String,
+    local_paths: Vec<PathBuf>,
+    default_branch: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct WorkflowRun {
+    database_id: Option<u64>,
+    name: Option<String>,
+    workflow_name: Option<String>,
+    head_branch: Option<String>,
+    status: Option<String>,
+    conclusion: Option<String>,
+    created_at: Option<String>,
+    url: Option<String>,
+    event: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    log_tail: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct PullRequest {
+    number: u64,
+    title: String,
+    head_ref_name: String,
+    is_draft: bool,
+    url: String,
+}
+
+#[derive(Debug, Serialize)]
+struct RepoAssessment {
+    repo: String,
+    local_paths: Vec<String>,
+    runs: Vec<WorkflowRun>,
+    failed_runs: Vec<WorkflowRun>,
+    prs: Vec<PullRequest>,
+    local_dirty: Vec<String>,
+    errors: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GhRepoItem {
+    name_with_owner: Option<String>,
+    default_branch_ref: Option<BranchRef>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BranchRef {
+    name: Option<String>,
+}
+
+fn run_cmd(program: &str, args: &[&str], cwd: Option<&Path>) -> Result<String, String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let output = cmd.output().map_err(|e| e.to_string())?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Err(if stderr.is_empty() { stdout } else { stderr })
+    }
+}
+
+fn parse_github_slug(remote_url: &str) -> Option<String> {
+    let url = remote_url.trim().trim_end_matches(".git");
+    let idx = url.find("github.com")?;
+    let rest = &url[idx + "github.com".len()..];
+    let rest = rest.trim_start_matches([':', '/']);
+    let mut parts = rest.split('/');
+    let owner = parts.next()?;
+    let repo = parts.next()?;
+    if owner.is_empty() || repo.is_empty() {
+        None
+    } else {
+        Some(format!("{owner}/{repo}"))
+    }
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let mut dp = vec![vec![false; t.len() + 1]; p.len() + 1];
+    dp[0][0] = true;
+    for i in 1..=p.len() {
+        if p[i - 1] == '*' {
+            dp[i][0] = dp[i - 1][0];
+        }
+    }
+    for i in 1..=p.len() {
+        for j in 1..=t.len() {
+            dp[i][j] = match p[i - 1] {
+                '*' => dp[i - 1][j] || dp[i][j - 1],
+                '?' => dp[i - 1][j - 1],
+                c => dp[i - 1][j - 1] && c == t[j - 1],
+            };
+        }
+    }
+    dp[p.len()][t.len()]
+}
+
+fn matches_patterns(slug: &str, patterns: &[String]) -> bool {
+    patterns.is_empty() || patterns.iter().any(|p| glob_match(p, slug))
+}
+
+fn discover_local_repos(owners: &[String], patterns: &[String]) -> BTreeMap<String, RepoTarget> {
+    let mut repos: BTreeMap<String, RepoTarget> = BTreeMap::new();
+    let root = Path::new(WORKSPACE_ROOT);
+    let Ok(owner_entries) = fs::read_dir(root) else {
+        return repos;
+    };
+
+    for owner_entry in owner_entries.flatten() {
+        let owner_path = owner_entry.path();
+        let owner_name = owner_entry.file_name().to_string_lossy().into_owned();
+        if !owner_path.is_dir() || owner_name.starts_with('.') {
+            continue;
+        }
+        if !owners.is_empty() && !owners.iter().any(|o| o == &owner_name) {
+            continue;
+        }
+        let Ok(repo_entries) = fs::read_dir(&owner_path) else {
+            continue;
+        };
+        for repo_entry in repo_entries.flatten() {
+            let repo_path = repo_entry.path();
+            let repo_name = repo_entry.file_name().to_string_lossy().into_owned();
+            if !repo_path.is_dir() || repo_name.starts_with('.') {
+                continue;
+            }
+
+            let mut candidates = vec![repo_path.clone()];
+            if let Ok(branch_entries) = fs::read_dir(&repo_path) {
+                for b in branch_entries.flatten() {
+                    let bp = b.path();
+                    if bp.is_dir() && !b.file_name().to_string_lossy().starts_with('.') {
+                        candidates.push(bp);
+                    }
+                }
+            }
+
+            for cand in candidates {
+                if !cand.join(".git").exists() {
+                    continue;
+                }
+                let slug = run_cmd("git", &["remote", "get-url", "origin"], Some(&cand))
+                    .ok()
+                    .and_then(|u| parse_github_slug(&u))
+                    .unwrap_or_else(|| format!("{owner_name}/{repo_name}"));
+
+                if !matches_patterns(&slug, patterns) {
+                    continue;
+                }
+                let target = repos.entry(slug.clone()).or_insert_with(|| RepoTarget {
+                    slug,
+                    local_paths: Vec::new(),
+                    default_branch: None,
+                });
+                if !target.local_paths.contains(&cand) {
+                    target.local_paths.push(cand);
+                }
+            }
+        }
+    }
+    repos
+}
+
+fn discover_remote_repos(owners: &[String], patterns: &[String]) -> BTreeMap<String, RepoTarget> {
+    let mut repos: BTreeMap<String, RepoTarget> = BTreeMap::new();
+    for owner in owners {
+        let out = match run_cmd(
+            "gh",
+            &[
+                "repo",
+                "list",
+                owner,
+                "--limit",
+                "200",
+                "--no-archived",
+                "--json",
+                "nameWithOwner,defaultBranchRef",
+            ],
+            None,
+        ) {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("warning: failed to list remote repos for {owner}: {e}");
+                continue;
+            }
+        };
+        let items: Vec<GhRepoItem> = match serde_json::from_str(&out) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        for item in items {
+            let Some(slug) = item.name_with_owner else {
+                continue;
+            };
+            if !matches_patterns(&slug, patterns) {
+                continue;
+            }
+            let default_branch = item.default_branch_ref.and_then(|b| b.name);
+            repos.insert(
+                slug.clone(),
+                RepoTarget {
+                    slug,
+                    local_paths: Vec::new(),
+                    default_branch,
+                },
+            );
+        }
+    }
+    repos
+}
+
+fn get_failed_log_tail(slug: &str, run_id: u64, tail_lines: usize) -> String {
+    let id_str = run_id.to_string();
+    match run_cmd("gh", &["run", "view", &id_str, "-R", slug, "--log-failed"], None) {
+        Ok(out) => {
+            let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
+            if lines.len() > tail_lines {
+                let mut res = vec!["..."];
+                res.extend_from_slice(&lines[lines.len() - tail_lines..]);
+                res.join("\n")
+            } else {
+                lines.join("\n")
+            }
+        }
+        Err(e) => format!("(failed to fetch logs: {e})"),
+    }
+}
+
+fn assess_repo(target: &RepoTarget, args: &AssessArgs) -> RepoAssessment {
+    let check_prs = args.prs || args.all;
+    let check_git = args.git || args.all;
+
+    let mut result = RepoAssessment {
+        repo: target.slug.clone(),
+        local_paths: target
+            .local_paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        runs: Vec::new(),
+        failed_runs: Vec::new(),
+        prs: Vec::new(),
+        local_dirty: Vec::new(),
+        errors: Vec::new(),
+    };
+
+    let mut target_branch = args.branch.clone();
+    if args.default_branch && target_branch.is_none() {
+        if let Some(ref db) = target.default_branch {
+            target_branch = Some(db.clone());
+        } else if let Ok(out) = run_cmd(
+            "gh",
+            &[
+                "repo",
+                "view",
+                &target.slug,
+                "--json",
+                "defaultBranchRef",
+                "-q",
+                ".defaultBranchRef.name",
+            ],
+            None,
+        ) {
+            let trimmed = out.trim();
+            if !trimmed.is_empty() {
+                target_branch = Some(trimmed.to_string());
+            }
+        }
+    }
+
+    let limit_str = args.limit.to_string();
+    let mut run_args = vec![
+        "run",
+        "list",
+        "-R",
+        &target.slug,
+        "--limit",
+        &limit_str,
+        "--json",
+        "databaseId,name,workflowName,headBranch,status,conclusion,createdAt,url,event",
+    ];
+    if let Some(ref br) = target_branch {
+        run_args.push("--branch");
+        run_args.push(br);
+    }
+
+    match run_cmd("gh", &run_args, None) {
+        Ok(out) => match serde_json::from_str::<Vec<WorkflowRun>>(&out) {
+            Ok(runs) => {
+                let mut failed: Vec<WorkflowRun> = runs
+                    .iter()
+                    .filter(|r| {
+                        r.conclusion
+                            .as_deref()
+                            .map(|c| FAILED_CONCLUSIONS.contains(&c.to_lowercase().as_str()))
+                            .unwrap_or(false)
+                    })
+                    .cloned()
+                    .collect();
+
+                if args.logs {
+                    for r in failed.iter_mut().take(3) {
+                        if let Some(id) = r.database_id {
+                            r.log_tail = Some(get_failed_log_tail(&target.slug, id, args.log_lines));
+                        }
+                    }
+                }
+                result.runs = runs;
+                result.failed_runs = failed;
+            }
+            Err(e) => result.errors.push(format!("runs json: {e}")),
+        },
+        Err(e) => result.errors.push(format!("runs: {e}")),
+    }
+
+    if check_prs {
+        match run_cmd(
+            "gh",
+            &[
+                "pr",
+                "list",
+                "-R",
+                &target.slug,
+                "--state",
+                "open",
+                "--limit",
+                "20",
+                "--json",
+                "number,title,headRefName,isDraft,url",
+            ],
+            None,
+        ) {
+            Ok(out) => match serde_json::from_str::<Vec<PullRequest>>(&out) {
+                Ok(prs) => result.prs = prs,
+                Err(e) => result.errors.push(format!("prs json: {e}")),
+            },
+            Err(e) => result.errors.push(format!("prs: {e}")),
+        }
+    }
+
+    if check_git {
+        for path in &target.local_paths {
+            if let Ok(out) = run_cmd("git", &["status", "--porcelain"], Some(path)) {
+                if !out.trim().is_empty() {
+                    result.local_dirty.push(path.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+
+    result
+}
+
+struct Colors(bool);
+
+impl Colors {
+    fn wrap(&self, code: &str, text: &str) -> String {
+        if self.0 {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_string()
+        }
+    }
+    fn red(&self, s: &str) -> String { self.wrap("31", s) }
+    fn green(&self, s: &str) -> String { self.wrap("32", s) }
+    fn yellow(&self, s: &str) -> String { self.wrap("33", s) }
+    fn cyan(&self, s: &str) -> String { self.wrap("36", s) }
+    fn dim(&self, s: &str) -> String { self.wrap("2", s) }
+    fn bold(&self, s: &str) -> String { self.wrap("1", s) }
+}
+
+fn print_report(results: &[RepoAssessment], failed_only: bool, c: &Colors) {
+    let total = results.len();
+    let repos_with_failures = results.iter().filter(|r| !r.failed_runs.is_empty()).count();
+    let repos_with_errors = results.iter().filter(|r| !r.errors.is_empty()).count();
+
+    for r in results {
+        if failed_only && r.failed_runs.is_empty() {
+            continue;
+        }
+
+        let badge = if !r.failed_runs.is_empty() {
+            c.red("FAIL")
+        } else if !r.errors.is_empty() {
+            c.yellow("ERR ")
+        } else if !r.runs.is_empty() {
+            c.green("OK  ")
+        } else {
+            c.dim("NONE")
+        };
+
+        let mut extras = Vec::new();
+        if !r.failed_runs.is_empty() {
+            extras.push(c.red(&format!("{} failed", r.failed_runs.len())));
+        } else if !r.runs.is_empty() {
+            extras.push(c.green(&format!("{} runs ok", r.runs.len())));
+        }
+        if !r.prs.is_empty() {
+            extras.push(c.cyan(&format!("{} open PRs", r.prs.len())));
+        }
+        if !r.local_dirty.is_empty() {
+            extras.push(c.yellow(&format!("{} dirty local", r.local_dirty.len())));
+        }
+        if !r.errors.is_empty() {
+            extras.push(c.yellow("error"));
+        }
+
+        let summary = if extras.is_empty() {
+            c.dim("no recent runs")
+        } else {
+            extras.join(", ")
+        };
+        println!("[{badge}] {}  ({summary})", c.bold(&r.repo));
+
+        for run in &r.failed_runs {
+            let wf = run
+                .workflow_name
+                .as_deref()
+                .or(run.name.as_deref())
+                .unwrap_or("workflow");
+            let br = run.head_branch.as_deref().unwrap_or("?");
+            let concl = run.conclusion.as_deref().unwrap_or("failure");
+            let created = run.created_at.as_deref().unwrap_or("").get(..10).unwrap_or("");
+            let url = run.url.as_deref().unwrap_or("");
+            println!(
+                "       {} {wf} [{br}] ({concl}, {created}) {}",
+                c.red("✗"),
+                c.dim(url)
+            );
+            if let Some(ref tail) = run.log_tail {
+                for line in tail.lines() {
+                    println!("         {}", c.dim(line));
+                }
+            }
+        }
+
+        for pr in &r.prs {
+            let draft = if pr.is_draft { " [draft]" } else { "" };
+            println!(
+                "       {} #{} {}{} ({})",
+                c.cyan("PR"),
+                pr.number,
+                pr.title,
+                draft,
+                pr.head_ref_name
+            );
+        }
+
+        for path in &r.local_dirty {
+            println!("       {} {path}", c.yellow("dirty"));
+        }
+
+        for err in &r.errors {
+            println!("       {} {err}", c.yellow("!"));
+        }
+    }
+
+    println!();
+    println!(
+        "Assessed {total} repos: {} with failed CI, {} with errors.",
+        c.red(&repos_with_failures.to_string()),
+        c.yellow(&repos_with_errors.to_string())
+    );
+}
+
+fn cmd_assess(args: AssessArgs) -> ExitCode {
+    let mut targets: BTreeMap<String, RepoTarget> = BTreeMap::new();
+
+    for slug in &args.repos {
+        targets.insert(
+            slug.clone(),
+            RepoTarget {
+                slug: slug.clone(),
+                local_paths: Vec::new(),
+                default_branch: None,
+            },
+        );
+    }
+
+    let use_local = args.local || (args.repos.is_empty() && !args.remote);
+    if use_local {
+        for (slug, t) in discover_local_repos(&args.owners, &args.patterns) {
+            targets
+                .entry(slug)
+                .and_modify(|existing| existing.local_paths.extend(t.local_paths.clone()))
+                .or_insert(t);
+        }
+    }
+
+    if args.remote {
+        let owners = if args.owners.is_empty() {
+            match run_cmd("gh", &["api", "user", "-q", ".login"], None) {
+                Ok(u) if !u.trim().is_empty() => vec![u.trim().to_string()],
+                _ => {
+                    eprintln!("error: --remote requires --owner or an authenticated `gh` user");
+                    return ExitCode::from(1);
+                }
+            }
+        } else {
+            args.owners.clone()
+        };
+
+        for (slug, t) in discover_remote_repos(&owners, &args.patterns) {
+            targets
+                .entry(slug)
+                .and_modify(|existing| existing.default_branch = t.default_branch.clone())
+                .or_insert(t);
+        }
+    }
+
+    if targets.is_empty() {
+        eprintln!("No repositories matched.");
+        return ExitCode::from(1);
+    }
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(args.jobs.max(1))
+        .build()
+        .expect("failed to build thread pool");
+
+    let target_list: Vec<RepoTarget> = targets.into_values().collect();
+    let results: Vec<RepoAssessment> = pool.install(|| {
+        target_list
+            .par_iter()
+            .map(|t| assess_repo(t, &args))
+            .collect()
+    });
+
+    if args.json {
+        let out_results: Vec<&RepoAssessment> = if args.failed_only {
+            results.iter().filter(|r| !r.failed_runs.is_empty()).collect()
+        } else {
+            results.iter().collect()
+        };
+        println!("{}", serde_json::to_string_pretty(&out_results).unwrap());
+    } else {
+        let use_color = std::io::stdout().is_terminal()
+            && !args.no_color
+            && env::var_os("NO_COLOR").is_none();
+        print_report(&results, args.failed_only, &Colors(use_color));
+    }
+
+    if results.iter().any(|r| !r.failed_runs.is_empty()) {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn cmd_pr_triage(args: PrTriageArgs) -> ExitCode {
+    let pr_str = args.pr.to_string();
+    let pr_json = run_cmd(
+        "gh",
+        &[
+            "pr",
+            "view",
+            &pr_str,
+            "-R",
+            &args.repo,
+            "--json",
+            "number,title,state,isDraft,mergeable,reviewDecision,headRefName,baseRefName,url,statusCheckRollup",
+        ],
+        None,
+    );
+    let comments_json = run_cmd(
+        "gh",
+        &["api", &format!("repos/{}/pulls/{}/comments", args.repo, args.pr)],
+        None,
+    );
+
+    match (pr_json, comments_json) {
+        (Ok(pr_raw), Ok(comments_raw)) => {
+            let pr_val: serde_json::Value = serde_json::from_str(&pr_raw).unwrap_or(serde_json::Value::Null);
+            let comments_val: serde_json::Value = serde_json::from_str(&comments_raw).unwrap_or(serde_json::Value::Array(vec![]));
+            if args.json {
+                let bundle = serde_json::json!({
+                    "pr": pr_val,
+                    "review_comments": comments_val,
+                });
+                println!("{}", serde_json::to_string_pretty(&bundle).unwrap());
+            } else {
+                println!(
+                    "PR #{} [{}]: {}",
+                    pr_val["number"],
+                    pr_val["state"].as_str().unwrap_or("?"),
+                    pr_val["title"].as_str().unwrap_or("")
+                );
+                println!("URL: {}", pr_val["url"].as_str().unwrap_or(""));
+                println!("Mergeable: {} | Review: {}", pr_val["mergeable"].as_str().unwrap_or("?"), pr_val["reviewDecision"].as_str().unwrap_or("NONE"));
+                if let Some(arr) = comments_val.as_array() {
+                    println!("Review comments: {}", arr.len());
+                    for c in arr.iter().take(10) {
+                        println!(
+                            "  - {}:{} {}",
+                            c["path"].as_str().unwrap_or("?"),
+                            c["line"],
+                            c["body"].as_str().unwrap_or("").lines().next().unwrap_or("")
+                        );
+                    }
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        (Err(e), _) | (_, Err(e)) => {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cmd_pr_ship(args: PrShipArgs) -> ExitCode {
+    let pr_str = args.pr.to_string();
+    let strategy_flag = match args.strategy.as_str() {
+        "merge" => "--merge",
+        "rebase" => "--rebase",
+        other => {
+            eprintln!("error: unsupported merge strategy '{other}' (use 'merge' or 'rebase')");
+            return ExitCode::from(1);
+        }
+    };
+
+    if args.watch {
+        if let Err(e) = run_cmd("gh", &["pr", "checks", &pr_str, "-R", &args.repo, "--watch"], None) {
+            eprintln!("error waiting for checks: {e}");
+            return ExitCode::from(1);
+        }
+    }
+
+    let mut merge_args = vec!["pr", "merge", &pr_str, "-R", &args.repo, strategy_flag];
+    if args.delete_branch {
+        merge_args.push("--delete-branch");
+    }
+    match run_cmd("gh", &merge_args, None) {
+        Ok(out) => {
+            if !out.trim().is_empty() {
+                println!("{}", out.trim());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error merging PR: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Assess(args) => cmd_assess(args),
+        Commands::PrTriage(args) => cmd_pr_triage(args),
+        Commands::PrShip(args) => cmd_pr_ship(args),
+    }
+}
