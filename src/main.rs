@@ -26,6 +26,10 @@ struct Cli {
 enum Commands {
     /// Assess multiple GitHub repos (local /workspace and remote) for failed CI runs, open PRs, and dirty worktrees.
     Assess(AssessArgs),
+    /// Parallel open-PR, review-decision, and check-rollup assessment across multiple repos.
+    PrAssess(PrAssessArgs),
+    /// Parallel local git & remote hygiene audit across /workspace/<owner>/<repo>/<branch>.
+    GitAudit(GitAuditArgs),
     /// Bundle PR metadata, failing checks, and review comments in one call.
     PrTriage(PrTriageArgs),
     /// Safely ship a PR: wait for checks (optional) and merge with merge/rebase (no squash).
@@ -97,6 +101,55 @@ struct AssessArgs {
     #[arg(long)]
     json: bool,
 
+    /// Disable ANSI colors.
+    #[arg(long)]
+    no_color: bool,
+}
+
+#[derive(ClapArgs, Debug)]
+struct PrAssessArgs {
+    /// Explicit owner/repo slugs to assess.
+    repos: Vec<String>,
+    /// Filter local repos by owner, or list remote repos for this owner (repeatable).
+    #[arg(short, long = "owner")]
+    owners: Vec<String>,
+    /// Glob pattern to filter owner/repo.
+    #[arg(short, long = "pattern")]
+    patterns: Vec<String>,
+    /// Discover repos remotely via `gh repo list`.
+    #[arg(long)]
+    remote: bool,
+    /// Only show repos that have open PRs.
+    #[arg(long)]
+    open_only: bool,
+    /// Parallel worker threads.
+    #[arg(short, long, default_value_t = 12)]
+    jobs: usize,
+    /// Output machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+    /// Disable ANSI colors.
+    #[arg(long)]
+    no_color: bool,
+}
+
+#[derive(ClapArgs, Debug)]
+struct GitAuditArgs {
+    /// Filter local repos by owner (repeatable).
+    #[arg(short, long = "owner")]
+    owners: Vec<String>,
+    /// Glob pattern to filter owner/repo.
+    #[arg(short, long = "pattern")]
+    patterns: Vec<String>,
+    /// Only show repos with issues (dirty, ahead/behind, or upstream mismatch).
+    #[arg(long)]
+    issues_only: bool,
+    /// Parallel worker threads.
+    #[arg(short, long, default_value_t = 12)]
+    jobs: usize,
+    /// Output machine-readable JSON.
+    #[arg(long)]
+    json: bool,
     /// Disable ANSI colors.
     #[arg(long)]
     no_color: bool,
@@ -801,10 +854,184 @@ fn cmd_pr_ship(args: PrShipArgs) -> ExitCode {
     }
 }
 
+fn cmd_pr_assess(args: PrAssessArgs) -> ExitCode {
+    let mut targets: BTreeMap<String, RepoTarget> = BTreeMap::new();
+    for slug in &args.repos {
+        targets.insert(slug.clone(), RepoTarget { slug: slug.clone(), ..Default::default() });
+    }
+    if args.repos.is_empty() && !args.remote {
+        for (slug, t) in discover_local_repos(&args.owners, &args.patterns) {
+            targets.insert(slug, t);
+        }
+    }
+    if args.remote {
+        let owners = if args.owners.is_empty() {
+            match run_cmd("gh", &["api", "user", "-q", ".login"], None) {
+                Ok(u) if !u.trim().is_empty() => vec![u.trim().to_string()],
+                _ => {
+                    eprintln!("error: --remote requires --owner or an authenticated `gh` user");
+                    return ExitCode::from(1);
+                }
+            }
+        } else {
+            args.owners.clone()
+        };
+        for (slug, t) in discover_remote_repos(&owners, &args.patterns) {
+            targets.entry(slug).or_insert(t);
+        }
+    }
+    if targets.is_empty() {
+        eprintln!("No repositories matched.");
+        return ExitCode::from(1);
+    }
+
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(args.jobs.max(1)).build().unwrap();
+    let list: Vec<RepoTarget> = targets.into_values().collect();
+    let results: Vec<serde_json::Value> = pool.install(|| {
+        list.par_iter()
+            .map(|t| {
+                let out = run_cmd(
+                    "gh",
+                    &[
+                        "pr", "list", "-R", &t.slug, "--state", "open", "--limit", "20", "--json",
+                        "number,title,headRefName,isDraft,mergeable,reviewDecision,statusCheckRollup,url",
+                    ],
+                    None,
+                );
+                match out {
+                    Ok(raw) => {
+                        let prs: serde_json::Value = serde_json::from_str(&raw).unwrap_or(serde_json::json!([]));
+                        serde_json::json!({ "repo": t.slug, "prs": prs, "error": null })
+                    }
+                    Err(e) => serde_json::json!({ "repo": t.slug, "prs": [], "error": e }),
+                }
+            })
+            .collect()
+    });
+
+    if args.json {
+        let filtered: Vec<&serde_json::Value> = if args.open_only {
+            results.iter().filter(|r| !r["prs"].as_array().map(|a| a.is_empty()).unwrap_or(true)).collect()
+        } else {
+            results.iter().collect()
+        };
+        println!("{}", serde_json::to_string_pretty(&filtered).unwrap());
+    } else {
+        let use_color = std::io::stdout().is_terminal() && !args.no_color && env::var_os("NO_COLOR").is_none();
+        let c = Colors(use_color);
+        for r in &results {
+            let prs = r["prs"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
+            if args.open_only && prs.is_empty() {
+                continue;
+            }
+            let repo = r["repo"].as_str().unwrap_or("");
+            if let Some(err) = r["error"].as_str() {
+                println!("[{}] {}  ({})", c.yellow("ERR "), c.bold(repo), err);
+                continue;
+            }
+            if prs.is_empty() {
+                println!("[{}] {}", c.dim("NONE"), c.bold(repo));
+                continue;
+            }
+            println!("[{}] {}  ({} open)", c.cyan("PRS "), c.bold(repo), prs.len());
+            for pr in prs {
+                let num = pr["number"].as_u64().unwrap_or(0);
+                let title = pr["title"].as_str().unwrap_or("");
+                let mergeable = pr["mergeable"].as_str().unwrap_or("?");
+                let review = pr["reviewDecision"].as_str().unwrap_or("NONE");
+                let draft = if pr["isDraft"].as_bool().unwrap_or(false) { " [draft]" } else { "" };
+                println!("       #{} {}{} [mergeable={}, review={}]", num, title, draft, mergeable, review);
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_git_audit(args: GitAuditArgs) -> ExitCode {
+    let targets = discover_local_repos(&args.owners, &args.patterns);
+    if targets.is_empty() {
+        eprintln!("No local repositories matched.");
+        return ExitCode::from(1);
+    }
+
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(args.jobs.max(1)).build().unwrap();
+    let list: Vec<RepoTarget> = targets.into_values().collect();
+    let results: Vec<serde_json::Value> = pool.install(|| {
+        list.par_iter()
+            .map(|t| {
+                let mut worktrees = Vec::new();
+                for path in &t.local_paths {
+                    let dirty = run_cmd("git", &["status", "--porcelain"], Some(path))
+                        .map(|o| !o.trim().is_empty())
+                        .unwrap_or(false);
+                    let ahead_behind = run_cmd("git", &["rev-list", "--left-right", "--count", "HEAD...@{u}"], Some(path))
+                        .ok()
+                        .map(|o| o.trim().to_string());
+                    let upstream_url = run_cmd("git", &["remote", "get-url", "upstream"], Some(path)).ok().map(|s| s.trim().to_string());
+                    let origin_url = run_cmd("git", &["remote", "get-url", "origin"], Some(path)).ok().map(|s| s.trim().to_string());
+                    let upstream_mismatch = match (&origin_url, &upstream_url) {
+                        (Some(o), Some(u)) => parse_github_slug(o) != parse_github_slug(u),
+                        _ => false,
+                    };
+                    worktrees.push(serde_json::json!({
+                        "path": path.to_string_lossy(),
+                        "dirty": dirty,
+                        "ahead_behind": ahead_behind,
+                        "upstream_mismatch": upstream_mismatch,
+                    }));
+                }
+                let has_issue = worktrees.iter().any(|w| {
+                    w["dirty"].as_bool().unwrap_or(false)
+                        || w["upstream_mismatch"].as_bool().unwrap_or(false)
+                        || w["ahead_behind"].as_str().map(|s| s != "0\t0").unwrap_or(false)
+                });
+                serde_json::json!({ "repo": t.slug, "has_issue": has_issue, "worktrees": worktrees })
+            })
+            .collect()
+    });
+
+    if args.json {
+        let filtered: Vec<&serde_json::Value> = if args.issues_only {
+            results.iter().filter(|r| r["has_issue"].as_bool().unwrap_or(false)).collect()
+        } else {
+            results.iter().collect()
+        };
+        println!("{}", serde_json::to_string_pretty(&filtered).unwrap());
+    } else {
+        let use_color = std::io::stdout().is_terminal() && !args.no_color && env::var_os("NO_COLOR").is_none();
+        let c = Colors(use_color);
+        for r in &results {
+            let has_issue = r["has_issue"].as_bool().unwrap_or(false);
+            if args.issues_only && !has_issue {
+                continue;
+            }
+            let repo = r["repo"].as_str().unwrap_or("");
+            let badge = if has_issue { c.yellow("WARN") } else { c.green("OK  ") };
+            println!("[{badge}] {}", c.bold(repo));
+            if let Some(wts) = r["worktrees"].as_array() {
+                for w in wts {
+                    let mut flags = Vec::new();
+                    if w["dirty"].as_bool().unwrap_or(false) { flags.push("dirty"); }
+                    if w["upstream_mismatch"].as_bool().unwrap_or(false) { flags.push("upstream-mismatch"); }
+                    if let Some(ab) = w["ahead_behind"].as_str() {
+                        if ab != "0\t0" { flags.push("ahead/behind"); }
+                    }
+                    if !flags.is_empty() {
+                        println!("       {} [{}]", w["path"].as_str().unwrap_or(""), flags.join(", "));
+                    }
+                }
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Commands::Assess(args) => cmd_assess(args),
+        Commands::PrAssess(args) => cmd_pr_assess(args),
+        Commands::GitAudit(args) => cmd_git_audit(args),
         Commands::PrTriage(args) => cmd_pr_triage(args),
         Commands::PrShip(args) => cmd_pr_ship(args),
     }
