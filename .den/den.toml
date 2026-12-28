@@ -1,1 +1,4 @@
-include = ["/workspace/common/main"]
+include = ["/workspace/common/main", "hub.rust"]
+
+[envs]
+hub = "github:RogerNavelsaker/denhub"
