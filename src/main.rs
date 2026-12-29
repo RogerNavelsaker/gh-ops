@@ -198,8 +198,8 @@ struct PrShipArgs {
     repo: String,
     /// Pull request number.
     pr: u64,
-    /// Merge strategy: merge or rebase (never squash).
-    #[arg(long, default_value = "merge")]
+    /// Merge strategy: merge or rebase (never squash; defaults to rebase).
+    #[arg(long, default_value = "rebase")]
     strategy: String,
     /// Wait for checks to finish before merging.
     #[arg(long)]
