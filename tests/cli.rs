@@ -33,3 +33,15 @@ fn completions_cover_existing_commands() {
         assert!(String::from_utf8_lossy(&output.stdout).contains("pr-triage"), "{shell}");
     }
 }
+
+#[test]
+fn pr_ship_help_documents_rebase_default_and_merge_option() {
+    let output = Command::new(env!("CARGO_BIN_EXE_gh-ops"))
+        .args(["pr-ship", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("defaults to rebase"), "{help}");
+    assert!(help.contains("[default: rebase]"), "{help}");
+}
