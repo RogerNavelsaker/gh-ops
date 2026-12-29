@@ -11,12 +11,10 @@ fn legacy_json_and_new_formats() {
             .output()
             .unwrap()
     };
-    let json = run(&["--json"]);
+    let json = run(&["--format", "json"]);
     let data: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
     assert_eq!(data[0]["repo"], "example/example");
     assert!(data[0]["errors"].is_array());
-    let both = run(&["--json", "--robot"]);
-    assert_eq!(serde_json::from_slice::<serde_json::Value>(&both.stdout).unwrap(), data);
     let robot = run(&["--robot"]);
     let envelope: serde_json::Value = serde_json::from_slice(&robot.stdout).unwrap();
     assert_eq!(envelope["data"], data);

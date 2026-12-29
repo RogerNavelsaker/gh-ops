@@ -7,6 +7,6 @@ description = "Fast GitHub CLI companion for multi-repo CI assessment, PR triage
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 rayon = "1"
-rhizome = { git = "https://github.com/RogerNavelsaker/rhizome.git", rev = "68efe92ddbebd693e9bfc8bb31681f0771073264", default-features = false }
+rhizome = { git = "https://github.com/RogerNavelsaker/rhizome.git", rev = "92a17b9c17bdac386678ccdf46e67a10b146d3c8", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
