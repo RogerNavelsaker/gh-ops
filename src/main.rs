@@ -1,10 +1,12 @@
-use clap::{Args as ClapArgs, Parser, Subcommand};
+use clap::{Args as ClapArgs, CommandFactory, Parser, Subcommand};
+use rhizome::completions::{CompletionShell, generate_completions};
+use rhizome::output::{Envelope, OutputMode};
+use rhizome::ui::{Style, DiagnosticLevel, diagnostic};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -36,6 +38,8 @@ enum Commands {
     PrTriage(PrTriageArgs),
     /// Safely ship a PR: wait for checks (optional) and merge with merge/rebase (no squash).
     PrShip(PrShipArgs),
+    /// Generate shell completions.
+    Completions { shell: CompletionShell },
 }
 
 #[derive(ClapArgs, Debug)]
@@ -99,9 +103,8 @@ struct AssessArgs {
     #[arg(short, long, default_value_t = 12)]
     jobs: usize,
 
-    /// Output machine-readable JSON.
-    #[arg(long)]
-    json: bool,
+    #[command(flatten)]
+    output: OutputOptions,
 
     /// Disable ANSI colors.
     #[arg(long)]
@@ -127,9 +130,8 @@ struct PrAssessArgs {
     /// Parallel worker threads.
     #[arg(short, long, default_value_t = 12)]
     jobs: usize,
-    /// Output machine-readable JSON.
-    #[arg(long)]
-    json: bool,
+    #[command(flatten)]
+    output: OutputOptions,
     /// Disable ANSI colors.
     #[arg(long)]
     no_color: bool,
@@ -149,9 +151,8 @@ struct GitAuditArgs {
     /// Parallel worker threads.
     #[arg(short, long, default_value_t = 12)]
     jobs: usize,
-    /// Output machine-readable JSON.
-    #[arg(long)]
-    json: bool,
+    #[command(flatten)]
+    output: OutputOptions,
     /// Disable ANSI colors.
     #[arg(long)]
     no_color: bool,
@@ -174,9 +175,8 @@ struct SyncArgs {
     /// Parallel worker threads.
     #[arg(short, long, default_value_t = 12)]
     jobs: usize,
-    /// Output machine-readable JSON.
-    #[arg(long)]
-    json: bool,
+    #[command(flatten)]
+    output: OutputOptions,
     /// Disable ANSI colors.
     #[arg(long)]
     no_color: bool,
@@ -188,9 +188,8 @@ struct PrTriageArgs {
     repo: String,
     /// Pull request number.
     pr: u64,
-    /// Output machine-readable JSON.
-    #[arg(long)]
-    json: bool,
+    #[command(flatten)]
+    output: OutputOptions,
 }
 
 #[derive(ClapArgs, Debug)]
@@ -208,6 +207,34 @@ struct PrShipArgs {
     /// Delete branch after merge.
     #[arg(long)]
     delete_branch: bool,
+}
+
+#[derive(ClapArgs, Debug)]
+struct OutputOptions {
+    /// Output machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+    /// Output a machine-readable envelope.
+    #[arg(long)]
+    robot: bool,
+    /// Select an output format.
+    #[arg(long, value_enum)]
+    format: Option<OutputMode>,
+}
+
+impl OutputOptions {
+    fn mode(&self) -> OutputMode {
+        if self.json { OutputMode::Json }
+        else if self.robot { OutputMode::Robot }
+        else { self.format.unwrap_or(OutputMode::Human) }
+    }
+
+    fn print<T: Serialize>(&self, data: T) {
+        match self.mode() {
+            OutputMode::Json => println!("{}", serde_json::to_string_pretty(&data).unwrap()),
+            mode => println!("{}", Envelope::success(data).serialize(mode).unwrap()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -577,10 +604,9 @@ fn assess_repo(target: &RepoTarget, args: &AssessArgs) -> RepoAssessment {
 
     if check_git {
         for path in &target.local_paths {
-            if let Ok(out) = run_cmd("git", &["status", "--porcelain"], Some(path)) {
-                if !out.trim().is_empty() {
-                    result.local_dirty.push(path.to_string_lossy().into_owned());
-                }
+            if let Ok(out) = run_cmd("git", &["status", "--porcelain"], Some(path))
+                && !out.trim().is_empty() {
+                result.local_dirty.push(path.to_string_lossy().into_owned());
             }
         }
     }
@@ -588,22 +614,18 @@ fn assess_repo(target: &RepoTarget, args: &AssessArgs) -> RepoAssessment {
     result
 }
 
-struct Colors(bool);
+struct Colors(Style);
 
 impl Colors {
-    fn wrap(&self, code: &str, text: &str) -> String {
-        if self.0 {
-            format!("\x1b[{code}m{text}\x1b[0m")
-        } else {
-            text.to_string()
-        }
+    fn new(no_color: bool) -> Self {
+        Self(if no_color || env::var_os("NO_COLOR").is_some() { Style::new(false, true) } else { Style::for_stdout() })
     }
-    fn red(&self, s: &str) -> String { self.wrap("31", s) }
-    fn green(&self, s: &str) -> String { self.wrap("32", s) }
-    fn yellow(&self, s: &str) -> String { self.wrap("33", s) }
-    fn cyan(&self, s: &str) -> String { self.wrap("36", s) }
-    fn dim(&self, s: &str) -> String { self.wrap("2", s) }
-    fn bold(&self, s: &str) -> String { self.wrap("1", s) }
+    fn red(&self, s: &str) -> String { self.0.err(s) }
+    fn green(&self, s: &str) -> String { self.0.ok(s) }
+    fn yellow(&self, s: &str) -> String { self.0.warn(s) }
+    fn cyan(&self, s: &str) -> String { self.0.info(s) }
+    fn dim(&self, s: &str) -> String { self.0.dim(s) }
+    fn bold(&self, s: &str) -> String { self.0.heading(s) }
 }
 
 fn print_report(results: &[RepoAssessment], failed_only: bool, c: &Colors) {
@@ -763,18 +785,15 @@ fn cmd_assess(args: AssessArgs) -> ExitCode {
             .collect()
     });
 
-    if args.json {
+    if args.output.mode() != OutputMode::Human {
         let out_results: Vec<&RepoAssessment> = if args.failed_only {
             results.iter().filter(|r| !r.failed_runs.is_empty()).collect()
         } else {
             results.iter().collect()
         };
-        println!("{}", serde_json::to_string_pretty(&out_results).unwrap());
+        args.output.print(&out_results);
     } else {
-        let use_color = std::io::stdout().is_terminal()
-            && !args.no_color
-            && env::var_os("NO_COLOR").is_none();
-        print_report(&results, args.failed_only, &Colors(use_color));
+        print_report(&results, args.failed_only, &Colors::new(args.no_color));
     }
 
     if results.iter().any(|r| !r.failed_runs.is_empty()) {
@@ -809,12 +828,12 @@ fn cmd_pr_triage(args: PrTriageArgs) -> ExitCode {
         (Ok(pr_raw), Ok(comments_raw)) => {
             let pr_val: serde_json::Value = serde_json::from_str(&pr_raw).unwrap_or(serde_json::Value::Null);
             let comments_val: serde_json::Value = serde_json::from_str(&comments_raw).unwrap_or(serde_json::Value::Array(vec![]));
-            if args.json {
+            if args.output.mode() != OutputMode::Human {
                 let bundle = serde_json::json!({
                     "pr": pr_val,
                     "review_comments": comments_val,
                 });
-                println!("{}", serde_json::to_string_pretty(&bundle).unwrap());
+                args.output.print(&bundle);
             } else {
                 println!(
                     "PR #{} [{}]: {}",
@@ -839,7 +858,7 @@ fn cmd_pr_triage(args: PrTriageArgs) -> ExitCode {
             ExitCode::SUCCESS
         }
         (Err(e), _) | (_, Err(e)) => {
-            eprintln!("error: {e}");
+            eprintln!("{}", diagnostic(DiagnosticLevel::Error, &e, Style::for_stderr()));
             ExitCode::from(1)
         }
     }
@@ -856,11 +875,9 @@ fn cmd_pr_ship(args: PrShipArgs) -> ExitCode {
         }
     };
 
-    if args.watch {
-        if let Err(e) = run_cmd("gh", &["pr", "checks", &pr_str, "-R", &args.repo, "--watch"], None) {
-            eprintln!("error waiting for checks: {e}");
-            return ExitCode::from(1);
-        }
+    if args.watch && let Err(e) = run_cmd("gh", &["pr", "checks", &pr_str, "-R", &args.repo, "--watch"], None) {
+        eprintln!("error waiting for checks: {e}");
+        return ExitCode::from(1);
     }
 
     let mut merge_args = vec!["pr", "merge", &pr_str, "-R", &args.repo, strategy_flag];
@@ -936,16 +953,15 @@ fn cmd_pr_assess(args: PrAssessArgs) -> ExitCode {
             .collect()
     });
 
-    if args.json {
+    if args.output.mode() != OutputMode::Human {
         let filtered: Vec<&serde_json::Value> = if args.open_only {
             results.iter().filter(|r| !r["prs"].as_array().map(|a| a.is_empty()).unwrap_or(true)).collect()
         } else {
             results.iter().collect()
         };
-        println!("{}", serde_json::to_string_pretty(&filtered).unwrap());
+        args.output.print(&filtered);
     } else {
-        let use_color = std::io::stdout().is_terminal() && !args.no_color && env::var_os("NO_COLOR").is_none();
-        let c = Colors(use_color);
+        let c = Colors::new(args.no_color);
         for r in &results {
             let prs = r["prs"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
             if args.open_only && prs.is_empty() {
@@ -1017,16 +1033,15 @@ fn cmd_git_audit(args: GitAuditArgs) -> ExitCode {
             .collect()
     });
 
-    if args.json {
+    if args.output.mode() != OutputMode::Human {
         let filtered: Vec<&serde_json::Value> = if args.issues_only {
             results.iter().filter(|r| r["has_issue"].as_bool().unwrap_or(false)).collect()
         } else {
             results.iter().collect()
         };
-        println!("{}", serde_json::to_string_pretty(&filtered).unwrap());
+        args.output.print(&filtered);
     } else {
-        let use_color = std::io::stdout().is_terminal() && !args.no_color && env::var_os("NO_COLOR").is_none();
-        let c = Colors(use_color);
+        let c = Colors::new(args.no_color);
         for r in &results {
             let has_issue = r["has_issue"].as_bool().unwrap_or(false);
             if args.issues_only && !has_issue {
@@ -1040,8 +1055,8 @@ fn cmd_git_audit(args: GitAuditArgs) -> ExitCode {
                     let mut flags = Vec::new();
                     if w["dirty"].as_bool().unwrap_or(false) { flags.push("dirty"); }
                     if w["upstream_mismatch"].as_bool().unwrap_or(false) { flags.push("upstream-mismatch"); }
-                    if let Some(ab) = w["ahead_behind"].as_str() {
-                        if ab != "0\t0" { flags.push("ahead/behind"); }
+                    if let Some(ab) = w["ahead_behind"].as_str() && ab != "0\t0" {
+                        flags.push("ahead/behind");
                     }
                     if !flags.is_empty() {
                         println!("       {} [{}]", w["path"].as_str().unwrap_or(""), flags.join(", "));
@@ -1158,11 +1173,10 @@ fn cmd_sync(args: SyncArgs) -> ExitCode {
         }).unwrap_or(false)
     });
 
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&results).unwrap());
+    if args.output.mode() != OutputMode::Human {
+        args.output.print(&results);
     } else {
-        let use_color = std::io::stdout().is_terminal() && !args.no_color && env::var_os("NO_COLOR").is_none();
-        let c = Colors(use_color);
+        let c = Colors::new(args.no_color);
         for r in &results {
             let repo = r["repo"].as_str().unwrap_or("");
             println!("{}", c.bold(repo));
@@ -1193,5 +1207,9 @@ fn main() -> ExitCode {
         Commands::Sync(args) => cmd_sync(args),
         Commands::PrTriage(args) => cmd_pr_triage(args),
         Commands::PrShip(args) => cmd_pr_ship(args),
+        Commands::Completions { shell } => {
+            generate_completions(&mut Cli::command(), shell, &mut std::io::stdout());
+            ExitCode::SUCCESS
+        }
     }
 }
