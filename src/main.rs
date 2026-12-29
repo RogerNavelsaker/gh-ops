@@ -211,9 +211,6 @@ struct PrShipArgs {
 
 #[derive(ClapArgs, Debug)]
 struct OutputOptions {
-    /// Output machine-readable JSON.
-    #[arg(long)]
-    json: bool,
     /// Output a machine-readable envelope.
     #[arg(long)]
     robot: bool,
@@ -224,9 +221,8 @@ struct OutputOptions {
 
 impl OutputOptions {
     fn mode(&self) -> OutputMode {
-        if self.json { OutputMode::Json }
-        else if self.robot { OutputMode::Robot }
-        else { self.format.unwrap_or(OutputMode::Human) }
+        if self.robot { OutputMode::Robot }
+        else { self.format.unwrap_or(OutputMode::Table) }
     }
 
     fn print<T: Serialize>(&self, data: T) {
@@ -785,7 +781,7 @@ fn cmd_assess(args: AssessArgs) -> ExitCode {
             .collect()
     });
 
-    if args.output.mode() != OutputMode::Human {
+    if args.output.mode() != OutputMode::Table {
         let out_results: Vec<&RepoAssessment> = if args.failed_only {
             results.iter().filter(|r| !r.failed_runs.is_empty()).collect()
         } else {
@@ -828,7 +824,7 @@ fn cmd_pr_triage(args: PrTriageArgs) -> ExitCode {
         (Ok(pr_raw), Ok(comments_raw)) => {
             let pr_val: serde_json::Value = serde_json::from_str(&pr_raw).unwrap_or(serde_json::Value::Null);
             let comments_val: serde_json::Value = serde_json::from_str(&comments_raw).unwrap_or(serde_json::Value::Array(vec![]));
-            if args.output.mode() != OutputMode::Human {
+            if args.output.mode() != OutputMode::Table {
                 let bundle = serde_json::json!({
                     "pr": pr_val,
                     "review_comments": comments_val,
@@ -953,7 +949,7 @@ fn cmd_pr_assess(args: PrAssessArgs) -> ExitCode {
             .collect()
     });
 
-    if args.output.mode() != OutputMode::Human {
+    if args.output.mode() != OutputMode::Table {
         let filtered: Vec<&serde_json::Value> = if args.open_only {
             results.iter().filter(|r| !r["prs"].as_array().map(|a| a.is_empty()).unwrap_or(true)).collect()
         } else {
@@ -1033,7 +1029,7 @@ fn cmd_git_audit(args: GitAuditArgs) -> ExitCode {
             .collect()
     });
 
-    if args.output.mode() != OutputMode::Human {
+    if args.output.mode() != OutputMode::Table {
         let filtered: Vec<&serde_json::Value> = if args.issues_only {
             results.iter().filter(|r| r["has_issue"].as_bool().unwrap_or(false)).collect()
         } else {
@@ -1173,7 +1169,7 @@ fn cmd_sync(args: SyncArgs) -> ExitCode {
         }).unwrap_or(false)
     });
 
-    if args.output.mode() != OutputMode::Human {
+    if args.output.mode() != OutputMode::Table {
         args.output.print(&results);
     } else {
         let c = Colors::new(args.no_color);
