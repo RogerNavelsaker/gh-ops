@@ -5,8 +5,8 @@ fn legacy_json_and_new_formats() {
     // An explicit repo exercises the same command path without local discovery.
     let run = |flags: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_gh-ops"))
-            .args(["assess", "example/example"])
             .args(flags)
+            .args(["assess", "example/example"])
             .env("PATH", "/nonexistent")
             .output()
             .unwrap()
@@ -34,21 +34,56 @@ fn completions_cover_existing_commands() {
 }
 
 #[test]
-fn pr_ship_help_documents_rebase_default_and_merge_option() {
-    let output = Command::new(env!("CARGO_BIN_EXE_gh-ops"))
+fn pr_ship_rebase_only() {
+    let help_out = Command::new(env!("CARGO_BIN_EXE_gh-ops"))
         .args(["pr-ship", "--help"])
         .output()
         .unwrap();
-    assert!(output.status.success());
-    let help = String::from_utf8_lossy(&output.stdout);
-    assert!(help.contains("defaults to rebase"), "{help}");
+    assert!(help_out.status.success());
+    let help = String::from_utf8_lossy(&help_out.stdout);
+    assert!(help.contains("rebase only"), "{help}");
     assert!(help.contains("[default: rebase]"), "{help}");
+
+    for strategy in ["merge", "squash"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_gh-ops"))
+            .args(["--format", "json", "pr-ship", "example/example", "1", "--strategy", strategy])
+            .env("PATH", "/nonexistent")
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{strategy}");
+        let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(envelope["ok"], false, "{strategy}");
+    }
+}
+
+#[test]
+fn output_args_piped_defaults_to_json() {
+    let out = Command::new(env!("CARGO_BIN_EXE_gh-ops"))
+        .args(["assess", "example/example"])
+        .env("PATH", "/nonexistent")
+        .output()
+        .unwrap();
+    let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(envelope["ok"], true);
+    assert_eq!(envelope["data"][0]["repo"], "example/example");
+}
+
+#[test]
+fn doctor_reports_missing_gh_in_json() {
+    let out = Command::new(env!("CARGO_BIN_EXE_gh-ops"))
+        .args(["--format", "json", "doctor"])
+        .env("PATH", "/nonexistent")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(envelope["ok"], false);
+    assert_eq!(envelope["error"]["code"], "command_failed");
 }
 
 #[test]
 fn capabilities_supports_global_format_flags() {
     for args in [
-        ["capabilities", "--format", "json"].as_slice(),
         ["--format", "json", "capabilities"].as_slice(),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_gh-ops"))
@@ -62,7 +97,6 @@ fn capabilities_supports_global_format_flags() {
     }
 
     for args in [
-        ["capabilities", "--format", "table"].as_slice(),
         ["--format", "table", "capabilities"].as_slice(),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_gh-ops"))

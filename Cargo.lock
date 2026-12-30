@@ -293,7 +293,7 @@ dependencies = [
 [[package]]
 name = "rhizome"
 version = "0.1.0"
-source = "git+https://github.com/RogerNavelsaker/rhizome.git?rev=a792b7a24465fb09da3702c3a33ca9ce3fd2e83a#a792b7a24465fb09da3702c3a33ca9ce3fd2e83a"
+source = "git+https://github.com/RogerNavelsaker/rhizome.git?rev=d0acd6e069778c6c8b4d42deccc26ae1eb959f80#d0acd6e069778c6c8b4d42deccc26ae1eb959f80"
 dependencies = [
  "clap",
  "clap_complete",

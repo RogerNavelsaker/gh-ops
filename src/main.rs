@@ -1,7 +1,7 @@
 use clap::{Args as ClapArgs, CommandFactory, Parser, Subcommand};
 use rhizome::capabilities::{from_clap, format_capabilities};
 use rhizome::completions::{CompletionShell, generate_completions};
-use rhizome::output::{Envelope, OutputMode};
+use rhizome::output::{Envelope, ErrorCode, OutputArgs, OutputMode, emit_failure};
 use rhizome::ui::{Style, DiagnosticLevel, diagnostic};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -22,7 +22,7 @@ const FAILED_CONCLUSIONS: &[&str] = &["failure", "timed_out", "startup_failure",
 )]
 struct Cli {
     #[command(flatten)]
-    output: OutputOptions,
+    output: OutputArgs,
     #[command(subcommand)]
     command: Commands,
 }
@@ -39,8 +39,10 @@ enum Commands {
     Sync(SyncArgs),
     /// Bundle PR metadata, failing checks, and review comments in one call.
     PrTriage(PrTriageArgs),
-    /// Safely ship a PR: wait for checks (optional) and merge with merge/rebase (no squash).
+    /// Safely ship a PR: wait for checks (optional) and merge with rebase only.
     PrShip(PrShipArgs),
+    /// Check local `gh` CLI and authentication status.
+    Doctor,
     /// Generate shell completions.
     Completions { shell: CompletionShell },
     /// Emit machine-readable capability manifest.
@@ -193,7 +195,7 @@ struct PrShipArgs {
     repo: String,
     /// Pull request number.
     pr: u64,
-    /// Merge strategy: merge or rebase (never squash; defaults to rebase).
+    /// Merge strategy: rebase only (defaults to rebase).
     #[arg(long, default_value = "rebase")]
     strategy: String,
     /// Wait for checks to finish before merging.
@@ -204,25 +206,20 @@ struct PrShipArgs {
     delete_branch: bool,
 }
 
-#[derive(ClapArgs, Debug)]
-struct OutputOptions {
-    /// Output a machine-readable envelope.
-    #[arg(long, global = true)]
-    robot: bool,
-    /// Select an output format.
-    #[arg(long, value_enum, global = true)]
-    format: Option<OutputMode>,
+fn emit_ok<T: Serialize>(output: &OutputArgs, data: T) {
+    if !output.quiet {
+        println!("{}", Envelope::success(data).serialize(output.resolve()).unwrap());
+    }
 }
 
-impl OutputOptions {
-    fn mode(&self) -> OutputMode {
-        if self.robot { OutputMode::Robot }
-        else { self.format.unwrap_or(OutputMode::Table) }
+fn fail_msg(msg: &str, output: &OutputArgs) -> ExitCode {
+    let mode = output.resolve();
+    if mode != OutputMode::Table {
+        let _ = emit_failure(mode, ErrorCode::CommandFailed, msg, output.quiet);
+    } else if !output.quiet {
+        eprintln!("{}", diagnostic(DiagnosticLevel::Error, msg, Style::for_stderr()));
     }
-
-    fn print<T: Serialize>(&self, data: T) {
-        println!("{}", Envelope::success(data).serialize(self.mode()).unwrap());
-    }
+    ExitCode::from(1)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -710,7 +707,7 @@ fn print_report(results: &[RepoAssessment], failed_only: bool, c: &Colors) {
     );
 }
 
-fn cmd_assess(args: AssessArgs, output: &OutputOptions) -> ExitCode {
+fn cmd_assess(args: AssessArgs, output: &OutputArgs) -> ExitCode {
     let mut targets: BTreeMap<String, RepoTarget> = BTreeMap::new();
 
     for slug in &args.repos {
@@ -739,8 +736,7 @@ fn cmd_assess(args: AssessArgs, output: &OutputOptions) -> ExitCode {
             match run_cmd("gh", &["api", "user", "-q", ".login"], None) {
                 Ok(u) if !u.trim().is_empty() => vec![u.trim().to_string()],
                 _ => {
-                    eprintln!("error: --remote requires --owner or an authenticated `gh` user");
-                    return ExitCode::from(1);
+                    return fail_msg("--remote requires --owner or an authenticated `gh` user", output);
                 }
             }
         } else {
@@ -756,8 +752,7 @@ fn cmd_assess(args: AssessArgs, output: &OutputOptions) -> ExitCode {
     }
 
     if targets.is_empty() {
-        eprintln!("No repositories matched.");
-        return ExitCode::from(1);
+        return fail_msg("No repositories matched.", output);
     }
 
     let pool = rayon::ThreadPoolBuilder::new()
@@ -773,13 +768,13 @@ fn cmd_assess(args: AssessArgs, output: &OutputOptions) -> ExitCode {
             .collect()
     });
 
-    if output.mode() != OutputMode::Table {
+    if output.resolve() != OutputMode::Table {
         let out_results: Vec<&RepoAssessment> = if args.failed_only {
             results.iter().filter(|r| !r.failed_runs.is_empty()).collect()
         } else {
             results.iter().collect()
         };
-        output.print(&out_results);
+        emit_ok(output, &out_results);
     } else {
         print_report(&results, args.failed_only, &Colors::new(args.no_color));
     }
@@ -791,7 +786,7 @@ fn cmd_assess(args: AssessArgs, output: &OutputOptions) -> ExitCode {
     }
 }
 
-fn cmd_pr_triage(args: PrTriageArgs, output: &OutputOptions) -> ExitCode {
+fn cmd_pr_triage(args: PrTriageArgs, output: &OutputArgs) -> ExitCode {
     let pr_str = args.pr.to_string();
     let pr_json = run_cmd(
         "gh",
@@ -816,12 +811,12 @@ fn cmd_pr_triage(args: PrTriageArgs, output: &OutputOptions) -> ExitCode {
         (Ok(pr_raw), Ok(comments_raw)) => {
             let pr_val: serde_json::Value = serde_json::from_str(&pr_raw).unwrap_or(serde_json::Value::Null);
             let comments_val: serde_json::Value = serde_json::from_str(&comments_raw).unwrap_or(serde_json::Value::Array(vec![]));
-            if output.mode() != OutputMode::Table {
+            if output.resolve() != OutputMode::Table {
                 let bundle = serde_json::json!({
                     "pr": pr_val,
                     "review_comments": comments_val,
                 });
-                output.print(&bundle);
+                emit_ok(output, &bundle);
             } else {
                 println!(
                     "PR #{} [{}]: {}",
@@ -852,41 +847,74 @@ fn cmd_pr_triage(args: PrTriageArgs, output: &OutputOptions) -> ExitCode {
     }
 }
 
-fn cmd_pr_ship(args: PrShipArgs) -> ExitCode {
+fn cmd_pr_ship(args: PrShipArgs, output: &OutputArgs) -> ExitCode {
     let pr_str = args.pr.to_string();
-    let strategy_flag = match args.strategy.as_str() {
-        "merge" => "--merge",
-        "rebase" => "--rebase",
-        other => {
-            eprintln!("error: unsupported merge strategy '{other}' (use 'merge' or 'rebase')");
-            return ExitCode::from(1);
+    if args.strategy != "rebase" {
+        return fail_msg(
+            &format!("unsupported merge strategy '{}' (only 'rebase' is allowed)", args.strategy),
+            output,
+        );
+    }
+
+    let head_oid = match run_cmd(
+        "gh",
+        &["pr", "view", &pr_str, "-R", &args.repo, "--json", "headRefOid", "-q", ".headRefOid"],
+        None,
+    ) {
+        Ok(oid) => {
+            let trimmed = oid.trim().to_string();
+            if trimmed.is_empty() {
+                return fail_msg("failed to resolve headRefOid for PR", output);
+            }
+            trimmed
+        }
+        Err(e) => {
+            return fail_msg(&format!("error fetching PR headRefOid: {e}"), output);
         }
     };
 
     if args.watch && let Err(e) = run_cmd("gh", &["pr", "checks", &pr_str, "-R", &args.repo, "--watch"], None) {
-        eprintln!("error waiting for checks: {e}");
-        return ExitCode::from(1);
+        return fail_msg(&format!("error waiting for checks: {e}"), output);
     }
 
-    let mut merge_args = vec!["pr", "merge", &pr_str, "-R", &args.repo, strategy_flag];
+    let mut merge_args = vec![
+        "pr",
+        "merge",
+        &pr_str,
+        "-R",
+        &args.repo,
+        "--rebase",
+        "--match-head-commit",
+        &head_oid,
+    ];
     if args.delete_branch {
         merge_args.push("--delete-branch");
     }
     match run_cmd("gh", &merge_args, None) {
         Ok(out) => {
-            if !out.trim().is_empty() {
+            let mode = output.resolve();
+            if mode != OutputMode::Table {
+                emit_ok(
+                    output,
+                    serde_json::json!({
+                        "repo": args.repo,
+                        "pr": args.pr,
+                        "strategy": "rebase",
+                        "headRefOid": head_oid,
+                        "merged": true,
+                        "output": out.trim(),
+                    }),
+                );
+            } else if !output.quiet && !out.trim().is_empty() {
                 println!("{}", out.trim());
             }
             ExitCode::SUCCESS
         }
-        Err(e) => {
-            eprintln!("error merging PR: {e}");
-            ExitCode::from(1)
-        }
+        Err(e) => fail_msg(&format!("error merging PR: {e}"), output),
     }
 }
 
-fn cmd_pr_assess(args: PrAssessArgs, output: &OutputOptions) -> ExitCode {
+fn cmd_pr_assess(args: PrAssessArgs, output: &OutputArgs) -> ExitCode {
     let mut targets: BTreeMap<String, RepoTarget> = BTreeMap::new();
     for slug in &args.repos {
         targets.insert(slug.clone(), RepoTarget { slug: slug.clone(), ..Default::default() });
@@ -901,8 +929,7 @@ fn cmd_pr_assess(args: PrAssessArgs, output: &OutputOptions) -> ExitCode {
             match run_cmd("gh", &["api", "user", "-q", ".login"], None) {
                 Ok(u) if !u.trim().is_empty() => vec![u.trim().to_string()],
                 _ => {
-                    eprintln!("error: --remote requires --owner or an authenticated `gh` user");
-                    return ExitCode::from(1);
+                    return fail_msg("--remote requires --owner or an authenticated `gh` user", output);
                 }
             }
         } else {
@@ -913,8 +940,7 @@ fn cmd_pr_assess(args: PrAssessArgs, output: &OutputOptions) -> ExitCode {
         }
     }
     if targets.is_empty() {
-        eprintln!("No repositories matched.");
-        return ExitCode::from(1);
+        return fail_msg("No repositories matched.", output);
     }
 
     let pool = rayon::ThreadPoolBuilder::new().num_threads(args.jobs.max(1)).build().unwrap();
@@ -941,13 +967,13 @@ fn cmd_pr_assess(args: PrAssessArgs, output: &OutputOptions) -> ExitCode {
             .collect()
     });
 
-    if output.mode() != OutputMode::Table {
+    if output.resolve() != OutputMode::Table {
         let filtered: Vec<&serde_json::Value> = if args.open_only {
             results.iter().filter(|r| !r["prs"].as_array().map(|a| a.is_empty()).unwrap_or(true)).collect()
         } else {
             results.iter().collect()
         };
-        output.print(&filtered);
+        emit_ok(output, &filtered);
     } else {
         let c = Colors::new(args.no_color);
         for r in &results {
@@ -978,7 +1004,7 @@ fn cmd_pr_assess(args: PrAssessArgs, output: &OutputOptions) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn cmd_git_audit(args: GitAuditArgs, output: &OutputOptions) -> ExitCode {
+fn cmd_git_audit(args: GitAuditArgs, output: &OutputArgs) -> ExitCode {
     let targets = discover_local_repos(&args.owners, &args.patterns);
     if targets.is_empty() {
         eprintln!("No local repositories matched.");
@@ -1021,13 +1047,13 @@ fn cmd_git_audit(args: GitAuditArgs, output: &OutputOptions) -> ExitCode {
             .collect()
     });
 
-    if output.mode() != OutputMode::Table {
+    if output.resolve() != OutputMode::Table {
         let filtered: Vec<&serde_json::Value> = if args.issues_only {
             results.iter().filter(|r| r["has_issue"].as_bool().unwrap_or(false)).collect()
         } else {
             results.iter().collect()
         };
-        output.print(&filtered);
+        emit_ok(output, &filtered);
     } else {
         let c = Colors::new(args.no_color);
         for r in &results {
@@ -1056,7 +1082,7 @@ fn cmd_git_audit(args: GitAuditArgs, output: &OutputOptions) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn cmd_sync(args: SyncArgs, output: &OutputOptions) -> ExitCode {
+fn cmd_sync(args: SyncArgs, output: &OutputArgs) -> ExitCode {
     let mut targets = discover_local_repos(&args.owners, &args.patterns);
     let mut missing_remote: Vec<RepoTarget> = Vec::new();
 
@@ -1065,8 +1091,7 @@ fn cmd_sync(args: SyncArgs, output: &OutputOptions) -> ExitCode {
             match run_cmd("gh", &["api", "user", "-q", ".login"], None) {
                 Ok(u) if !u.trim().is_empty() => vec![u.trim().to_string()],
                 _ => {
-                    eprintln!("error: --clone requires --owner or an authenticated `gh` user");
-                    return ExitCode::from(1);
+                    return fail_msg("--clone requires --owner or an authenticated `gh` user", output);
                 }
             }
         } else {
@@ -1161,8 +1186,8 @@ fn cmd_sync(args: SyncArgs, output: &OutputOptions) -> ExitCode {
         }).unwrap_or(false)
     });
 
-    if output.mode() != OutputMode::Table {
-        output.print(&results);
+    if output.resolve() != OutputMode::Table {
+        emit_ok(output, &results);
     } else {
         let c = Colors::new(args.no_color);
         for r in &results {
@@ -1186,6 +1211,51 @@ fn cmd_sync(args: SyncArgs, output: &OutputOptions) -> ExitCode {
     if has_errors { ExitCode::from(1) } else { ExitCode::SUCCESS }
 }
 
+fn cmd_doctor(output: &OutputArgs) -> ExitCode {
+    let gh_version = run_cmd("gh", &["--version"], None);
+    let gh_auth = run_cmd("gh", &["auth", "status"], None);
+
+    let gh_ok = gh_version.is_ok();
+    let auth_ok = gh_auth.is_ok();
+    let ok = gh_ok && auth_ok;
+
+    let mode = output.resolve();
+    if mode != OutputMode::Table {
+        let data = serde_json::json!({
+            "gh": {
+                "ok": gh_ok,
+                "version": gh_version.as_ref().ok().map(|s| s.lines().next().unwrap_or("").trim().to_string()),
+                "error": gh_version.as_ref().err().cloned(),
+            },
+            "auth": {
+                "ok": auth_ok,
+                "error": gh_auth.as_ref().err().cloned(),
+            },
+        });
+        if ok {
+            emit_ok(output, data);
+        } else {
+            let msg = if !gh_ok {
+                "gh CLI not available"
+            } else {
+                "gh auth status failed"
+            };
+            let _ = emit_failure(mode, ErrorCode::CommandFailed, msg, output.quiet);
+        }
+    } else if !output.quiet {
+        match &gh_version {
+            Ok(v) => println!("gh: {}", v.lines().next().unwrap_or("").trim()),
+            Err(e) => eprintln!("gh: error: {e}"),
+        }
+        match &gh_auth {
+            Ok(_) => println!("gh auth: ok"),
+            Err(e) => eprintln!("gh auth: error: {e}"),
+        }
+    }
+
+    if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
@@ -1194,14 +1264,15 @@ fn main() -> ExitCode {
         Commands::GitAudit(args) => cmd_git_audit(args, &cli.output),
         Commands::Sync(args) => cmd_sync(args, &cli.output),
         Commands::PrTriage(args) => cmd_pr_triage(args, &cli.output),
-        Commands::PrShip(args) => cmd_pr_ship(args),
+        Commands::PrShip(args) => cmd_pr_ship(args, &cli.output),
+        Commands::Doctor => cmd_doctor(&cli.output),
         Commands::Completions { shell } => {
             generate_completions(&mut Cli::command(), shell, &mut std::io::stdout());
             ExitCode::SUCCESS
         }
         Commands::Capabilities => {
             let manifest = from_clap("gh-ops", &Cli::command());
-            println!("{}", format_capabilities(&manifest, cli.output.mode()).unwrap());
+            println!("{}", format_capabilities(&manifest, cli.output.resolve()).unwrap());
             ExitCode::SUCCESS
         }
     }
