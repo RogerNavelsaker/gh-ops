@@ -1,4 +1,5 @@
 use clap::{Args as ClapArgs, CommandFactory, Parser, Subcommand};
+use rhizome::capabilities::{from_clap, format_capabilities};
 use rhizome::completions::{CompletionShell, generate_completions};
 use rhizome::output::{Envelope, OutputMode};
 use rhizome::ui::{Style, DiagnosticLevel, diagnostic};
@@ -40,6 +41,8 @@ enum Commands {
     PrShip(PrShipArgs),
     /// Generate shell completions.
     Completions { shell: CompletionShell },
+    /// Emit machine-readable capability manifest.
+    Capabilities,
 }
 
 #[derive(ClapArgs, Debug)]
@@ -226,10 +229,7 @@ impl OutputOptions {
     }
 
     fn print<T: Serialize>(&self, data: T) {
-        match self.mode() {
-            OutputMode::Json => println!("{}", serde_json::to_string_pretty(&data).unwrap()),
-            mode => println!("{}", Envelope::success(data).serialize(mode).unwrap()),
-        }
+        println!("{}", Envelope::success(data).serialize(self.mode()).unwrap());
     }
 }
 
@@ -1205,6 +1205,11 @@ fn main() -> ExitCode {
         Commands::PrShip(args) => cmd_pr_ship(args),
         Commands::Completions { shell } => {
             generate_completions(&mut Cli::command(), shell, &mut std::io::stdout());
+            ExitCode::SUCCESS
+        }
+        Commands::Capabilities => {
+            let manifest = from_clap("gh-ops", &Cli::command());
+            println!("{}", format_capabilities(&manifest, OutputMode::Json).unwrap());
             ExitCode::SUCCESS
         }
     }
