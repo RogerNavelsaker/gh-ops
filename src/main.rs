@@ -21,6 +21,8 @@ const FAILED_CONCLUSIONS: &[&str] = &["failure", "timed_out", "startup_failure",
     about = "Fast GitHub CLI companion for multi-repo CI assessment, PR triage, and safe PR shipping."
 )]
 struct Cli {
+    #[command(flatten)]
+    output: OutputOptions,
     #[command(subcommand)]
     command: Commands,
 }
@@ -106,8 +108,6 @@ struct AssessArgs {
     #[arg(short, long, default_value_t = 12)]
     jobs: usize,
 
-    #[command(flatten)]
-    output: OutputOptions,
 
     /// Disable ANSI colors.
     #[arg(long)]
@@ -133,8 +133,6 @@ struct PrAssessArgs {
     /// Parallel worker threads.
     #[arg(short, long, default_value_t = 12)]
     jobs: usize,
-    #[command(flatten)]
-    output: OutputOptions,
     /// Disable ANSI colors.
     #[arg(long)]
     no_color: bool,
@@ -154,8 +152,6 @@ struct GitAuditArgs {
     /// Parallel worker threads.
     #[arg(short, long, default_value_t = 12)]
     jobs: usize,
-    #[command(flatten)]
-    output: OutputOptions,
     /// Disable ANSI colors.
     #[arg(long)]
     no_color: bool,
@@ -178,8 +174,6 @@ struct SyncArgs {
     /// Parallel worker threads.
     #[arg(short, long, default_value_t = 12)]
     jobs: usize,
-    #[command(flatten)]
-    output: OutputOptions,
     /// Disable ANSI colors.
     #[arg(long)]
     no_color: bool,
@@ -191,8 +185,6 @@ struct PrTriageArgs {
     repo: String,
     /// Pull request number.
     pr: u64,
-    #[command(flatten)]
-    output: OutputOptions,
 }
 
 #[derive(ClapArgs, Debug)]
@@ -215,10 +207,10 @@ struct PrShipArgs {
 #[derive(ClapArgs, Debug)]
 struct OutputOptions {
     /// Output a machine-readable envelope.
-    #[arg(long)]
+    #[arg(long, global = true)]
     robot: bool,
     /// Select an output format.
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, global = true)]
     format: Option<OutputMode>,
 }
 
@@ -718,7 +710,7 @@ fn print_report(results: &[RepoAssessment], failed_only: bool, c: &Colors) {
     );
 }
 
-fn cmd_assess(args: AssessArgs) -> ExitCode {
+fn cmd_assess(args: AssessArgs, output: &OutputOptions) -> ExitCode {
     let mut targets: BTreeMap<String, RepoTarget> = BTreeMap::new();
 
     for slug in &args.repos {
@@ -781,13 +773,13 @@ fn cmd_assess(args: AssessArgs) -> ExitCode {
             .collect()
     });
 
-    if args.output.mode() != OutputMode::Table {
+    if output.mode() != OutputMode::Table {
         let out_results: Vec<&RepoAssessment> = if args.failed_only {
             results.iter().filter(|r| !r.failed_runs.is_empty()).collect()
         } else {
             results.iter().collect()
         };
-        args.output.print(&out_results);
+        output.print(&out_results);
     } else {
         print_report(&results, args.failed_only, &Colors::new(args.no_color));
     }
@@ -799,7 +791,7 @@ fn cmd_assess(args: AssessArgs) -> ExitCode {
     }
 }
 
-fn cmd_pr_triage(args: PrTriageArgs) -> ExitCode {
+fn cmd_pr_triage(args: PrTriageArgs, output: &OutputOptions) -> ExitCode {
     let pr_str = args.pr.to_string();
     let pr_json = run_cmd(
         "gh",
@@ -824,12 +816,12 @@ fn cmd_pr_triage(args: PrTriageArgs) -> ExitCode {
         (Ok(pr_raw), Ok(comments_raw)) => {
             let pr_val: serde_json::Value = serde_json::from_str(&pr_raw).unwrap_or(serde_json::Value::Null);
             let comments_val: serde_json::Value = serde_json::from_str(&comments_raw).unwrap_or(serde_json::Value::Array(vec![]));
-            if args.output.mode() != OutputMode::Table {
+            if output.mode() != OutputMode::Table {
                 let bundle = serde_json::json!({
                     "pr": pr_val,
                     "review_comments": comments_val,
                 });
-                args.output.print(&bundle);
+                output.print(&bundle);
             } else {
                 println!(
                     "PR #{} [{}]: {}",
@@ -894,7 +886,7 @@ fn cmd_pr_ship(args: PrShipArgs) -> ExitCode {
     }
 }
 
-fn cmd_pr_assess(args: PrAssessArgs) -> ExitCode {
+fn cmd_pr_assess(args: PrAssessArgs, output: &OutputOptions) -> ExitCode {
     let mut targets: BTreeMap<String, RepoTarget> = BTreeMap::new();
     for slug in &args.repos {
         targets.insert(slug.clone(), RepoTarget { slug: slug.clone(), ..Default::default() });
@@ -949,13 +941,13 @@ fn cmd_pr_assess(args: PrAssessArgs) -> ExitCode {
             .collect()
     });
 
-    if args.output.mode() != OutputMode::Table {
+    if output.mode() != OutputMode::Table {
         let filtered: Vec<&serde_json::Value> = if args.open_only {
             results.iter().filter(|r| !r["prs"].as_array().map(|a| a.is_empty()).unwrap_or(true)).collect()
         } else {
             results.iter().collect()
         };
-        args.output.print(&filtered);
+        output.print(&filtered);
     } else {
         let c = Colors::new(args.no_color);
         for r in &results {
@@ -986,7 +978,7 @@ fn cmd_pr_assess(args: PrAssessArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn cmd_git_audit(args: GitAuditArgs) -> ExitCode {
+fn cmd_git_audit(args: GitAuditArgs, output: &OutputOptions) -> ExitCode {
     let targets = discover_local_repos(&args.owners, &args.patterns);
     if targets.is_empty() {
         eprintln!("No local repositories matched.");
@@ -1029,13 +1021,13 @@ fn cmd_git_audit(args: GitAuditArgs) -> ExitCode {
             .collect()
     });
 
-    if args.output.mode() != OutputMode::Table {
+    if output.mode() != OutputMode::Table {
         let filtered: Vec<&serde_json::Value> = if args.issues_only {
             results.iter().filter(|r| r["has_issue"].as_bool().unwrap_or(false)).collect()
         } else {
             results.iter().collect()
         };
-        args.output.print(&filtered);
+        output.print(&filtered);
     } else {
         let c = Colors::new(args.no_color);
         for r in &results {
@@ -1064,7 +1056,7 @@ fn cmd_git_audit(args: GitAuditArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn cmd_sync(args: SyncArgs) -> ExitCode {
+fn cmd_sync(args: SyncArgs, output: &OutputOptions) -> ExitCode {
     let mut targets = discover_local_repos(&args.owners, &args.patterns);
     let mut missing_remote: Vec<RepoTarget> = Vec::new();
 
@@ -1169,8 +1161,8 @@ fn cmd_sync(args: SyncArgs) -> ExitCode {
         }).unwrap_or(false)
     });
 
-    if args.output.mode() != OutputMode::Table {
-        args.output.print(&results);
+    if output.mode() != OutputMode::Table {
+        output.print(&results);
     } else {
         let c = Colors::new(args.no_color);
         for r in &results {
@@ -1197,11 +1189,11 @@ fn cmd_sync(args: SyncArgs) -> ExitCode {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Assess(args) => cmd_assess(args),
-        Commands::PrAssess(args) => cmd_pr_assess(args),
-        Commands::GitAudit(args) => cmd_git_audit(args),
-        Commands::Sync(args) => cmd_sync(args),
-        Commands::PrTriage(args) => cmd_pr_triage(args),
+        Commands::Assess(args) => cmd_assess(args, &cli.output),
+        Commands::PrAssess(args) => cmd_pr_assess(args, &cli.output),
+        Commands::GitAudit(args) => cmd_git_audit(args, &cli.output),
+        Commands::Sync(args) => cmd_sync(args, &cli.output),
+        Commands::PrTriage(args) => cmd_pr_triage(args, &cli.output),
         Commands::PrShip(args) => cmd_pr_ship(args),
         Commands::Completions { shell } => {
             generate_completions(&mut Cli::command(), shell, &mut std::io::stdout());
@@ -1209,7 +1201,7 @@ fn main() -> ExitCode {
         }
         Commands::Capabilities => {
             let manifest = from_clap("gh-ops", &Cli::command());
-            println!("{}", format_capabilities(&manifest, OutputMode::Json).unwrap());
+            println!("{}", format_capabilities(&manifest, cli.output.mode()).unwrap());
             ExitCode::SUCCESS
         }
     }

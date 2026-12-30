@@ -44,3 +44,32 @@ fn pr_ship_help_documents_rebase_default_and_merge_option() {
     assert!(help.contains("defaults to rebase"), "{help}");
     assert!(help.contains("[default: rebase]"), "{help}");
 }
+
+#[test]
+fn capabilities_supports_global_format_flags() {
+    for args in [
+        ["capabilities", "--format", "json"].as_slice(),
+        ["--format", "json", "capabilities"].as_slice(),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_gh-ops"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}");
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["ok"], true, "{args:?}");
+        assert!(envelope["data"]["commands"].is_array(), "{args:?}");
+    }
+
+    for args in [
+        ["capabilities", "--format", "table"].as_slice(),
+        ["--format", "table", "capabilities"].as_slice(),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_gh-ops"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}");
+        assert!(!output.stdout.is_empty(), "{args:?}");
+    }
+}
