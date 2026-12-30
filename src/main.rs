@@ -1,4 +1,4 @@
-use clap::{Args as ClapArgs, CommandFactory, Parser, Subcommand};
+use clap::{Args as ClapArgs, CommandFactory, FromArgMatches, Parser, Subcommand};
 use rhizome::capabilities::{from_clap, format_capabilities};
 use rhizome::completions::{CompletionShell, generate_completions};
 use rhizome::output::{Envelope, ErrorCode, OutputArgs, OutputMode, emit_failure};
@@ -222,6 +222,23 @@ fn fail_msg(msg: &str, output: &OutputArgs) -> ExitCode {
     ExitCode::from(1)
 }
 
+fn build_thread_pool(jobs: usize, output: &OutputArgs) -> Result<rayon::ThreadPool, ExitCode> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(jobs.max(1))
+        .build()
+        .map_err(|e| fail_msg(&format!("failed to create thread pool: {e}"), output))
+}
+
+fn is_valid_repo_slug(repo: &str) -> bool {
+    if repo.contains('?') || repo.contains('#') || repo.contains("..") {
+        return false;
+    }
+    let Some((owner, name)) = repo.split_once('/') else {
+        return false;
+    };
+    !owner.is_empty() && !name.is_empty() && !name.contains('/')
+}
+
 #[derive(Debug, Clone, Default)]
 struct RepoTarget {
     slug: String,
@@ -335,9 +352,28 @@ fn matches_patterns(slug: &str, patterns: &[String]) -> bool {
     patterns.is_empty() || patterns.iter().any(|p| glob_match(p, slug))
 }
 
+fn collect_worktrees(dir: &Path, out: &mut Vec<PathBuf>) {
+    if dir.join(".git").exists() {
+        out.push(dir.to_path_buf());
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() && !entry.file_name().to_string_lossy().starts_with('.') {
+            collect_worktrees(&path, out);
+        }
+    }
+}
+
 fn discover_local_repos(owners: &[String], patterns: &[String]) -> BTreeMap<String, RepoTarget> {
+    discover_local_repos_in(Path::new(WORKSPACE_ROOT), owners, patterns)
+}
+
+fn discover_local_repos_in(root: &Path, owners: &[String], patterns: &[String]) -> BTreeMap<String, RepoTarget> {
     let mut repos: BTreeMap<String, RepoTarget> = BTreeMap::new();
-    let root = Path::new(WORKSPACE_ROOT);
     let Ok(owner_entries) = fs::read_dir(root) else {
         return repos;
     };
@@ -361,15 +397,8 @@ fn discover_local_repos(owners: &[String], patterns: &[String]) -> BTreeMap<Stri
                 continue;
             }
 
-            let mut candidates = vec![repo_path.clone()];
-            if let Ok(branch_entries) = fs::read_dir(&repo_path) {
-                for b in branch_entries.flatten() {
-                    let bp = b.path();
-                    if bp.is_dir() && !b.file_name().to_string_lossy().starts_with('.') {
-                        candidates.push(bp);
-                    }
-                }
-            }
+            let mut candidates = Vec::new();
+            collect_worktrees(&repo_path, &mut candidates);
 
             for cand in candidates {
                 if !cand.join(".git").exists() {
@@ -397,8 +426,9 @@ fn discover_local_repos(owners: &[String], patterns: &[String]) -> BTreeMap<Stri
     repos
 }
 
-fn discover_remote_repos(owners: &[String], patterns: &[String]) -> BTreeMap<String, RepoTarget> {
+fn discover_remote_repos(owners: &[String], patterns: &[String], output: &OutputArgs) -> BTreeMap<String, RepoTarget> {
     let mut repos: BTreeMap<String, RepoTarget> = BTreeMap::new();
+    let warn_stderr = output.resolve() == OutputMode::Table && !output.quiet;
     for owner in owners {
         let out = match run_cmd(
             "gh",
@@ -416,14 +446,45 @@ fn discover_remote_repos(owners: &[String], patterns: &[String]) -> BTreeMap<Str
         ) {
             Ok(o) => o,
             Err(e) => {
-                eprintln!("warning: failed to list remote repos for {owner}: {e}");
+                if warn_stderr {
+                    eprintln!(
+                        "{}",
+                        diagnostic(
+                            DiagnosticLevel::Warning,
+                            &format!("failed to list remote repos for {owner}: {e}"),
+                            Style::for_stderr()
+                        )
+                    );
+                }
                 continue;
             }
         };
         let items: Vec<GhRepoItem> = match serde_json::from_str(&out) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(e) => {
+                if warn_stderr {
+                    eprintln!(
+                        "{}",
+                        diagnostic(
+                            DiagnosticLevel::Warning,
+                            &format!("failed to parse remote repos for {owner}: {e}"),
+                            Style::for_stderr()
+                        )
+                    );
+                }
+                continue;
+            }
         };
+        if items.len() >= 200 && warn_stderr {
+            eprintln!(
+                "{}",
+                diagnostic(
+                    DiagnosticLevel::Warning,
+                    &format!("remote repo list for {owner} reached --limit 200; results may be truncated"),
+                    Style::for_stderr()
+                )
+            );
+        }
         for item in items {
             let Some(slug) = item.name_with_owner else {
                 continue;
@@ -743,7 +804,7 @@ fn cmd_assess(args: AssessArgs, output: &OutputArgs) -> ExitCode {
             args.owners.clone()
         };
 
-        for (slug, t) in discover_remote_repos(&owners, &args.patterns) {
+        for (slug, t) in discover_remote_repos(&owners, &args.patterns, output) {
             targets
                 .entry(slug)
                 .and_modify(|existing| existing.default_branch = t.default_branch.clone())
@@ -755,10 +816,10 @@ fn cmd_assess(args: AssessArgs, output: &OutputArgs) -> ExitCode {
         return fail_msg("No repositories matched.", output);
     }
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(args.jobs.max(1))
-        .build()
-        .expect("failed to build thread pool");
+    let pool = match build_thread_pool(args.jobs, output) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
 
     let target_list: Vec<RepoTarget> = targets.into_values().collect();
     let results: Vec<RepoAssessment> = pool.install(|| {
@@ -787,6 +848,9 @@ fn cmd_assess(args: AssessArgs, output: &OutputArgs) -> ExitCode {
 }
 
 fn cmd_pr_triage(args: PrTriageArgs, output: &OutputArgs) -> ExitCode {
+    if !is_valid_repo_slug(&args.repo) {
+        return fail_msg(&format!("invalid repository slug '{}' (expected owner/repo)", args.repo), output);
+    }
     let pr_str = args.pr.to_string();
     let pr_json = run_cmd(
         "gh",
@@ -840,10 +904,7 @@ fn cmd_pr_triage(args: PrTriageArgs, output: &OutputArgs) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        (Err(e), _) | (_, Err(e)) => {
-            eprintln!("{}", diagnostic(DiagnosticLevel::Error, &e, Style::for_stderr()));
-            ExitCode::from(1)
-        }
+        (Err(e), _) | (_, Err(e)) => fail_msg(&e, output),
     }
 }
 
@@ -935,7 +996,7 @@ fn cmd_pr_assess(args: PrAssessArgs, output: &OutputArgs) -> ExitCode {
         } else {
             args.owners.clone()
         };
-        for (slug, t) in discover_remote_repos(&owners, &args.patterns) {
+        for (slug, t) in discover_remote_repos(&owners, &args.patterns, output) {
             targets.entry(slug).or_insert(t);
         }
     }
@@ -943,7 +1004,10 @@ fn cmd_pr_assess(args: PrAssessArgs, output: &OutputArgs) -> ExitCode {
         return fail_msg("No repositories matched.", output);
     }
 
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(args.jobs.max(1)).build().unwrap();
+    let pool = match build_thread_pool(args.jobs, output) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
     let list: Vec<RepoTarget> = targets.into_values().collect();
     let results: Vec<serde_json::Value> = pool.install(|| {
         list.par_iter()
@@ -1007,20 +1071,23 @@ fn cmd_pr_assess(args: PrAssessArgs, output: &OutputArgs) -> ExitCode {
 fn cmd_git_audit(args: GitAuditArgs, output: &OutputArgs) -> ExitCode {
     let targets = discover_local_repos(&args.owners, &args.patterns);
     if targets.is_empty() {
-        eprintln!("No local repositories matched.");
-        return ExitCode::from(1);
+        return fail_msg("No local repositories matched.", output);
     }
 
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(args.jobs.max(1)).build().unwrap();
+    let pool = match build_thread_pool(args.jobs, output) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
     let list: Vec<RepoTarget> = targets.into_values().collect();
     let results: Vec<serde_json::Value> = pool.install(|| {
         list.par_iter()
             .map(|t| {
                 let mut worktrees = Vec::new();
                 for path in &t.local_paths {
-                    let dirty = run_cmd("git", &["status", "--porcelain"], Some(path))
-                        .map(|o| !o.trim().is_empty())
-                        .unwrap_or(false);
+                    let (dirty, status_error) = match run_cmd("git", &["status", "--porcelain"], Some(path)) {
+                        Ok(o) => (!o.trim().is_empty(), None),
+                        Err(e) => (false, Some(e)),
+                    };
                     let ahead_behind = run_cmd("git", &["rev-list", "--left-right", "--count", "HEAD...@{u}"], Some(path))
                         .ok()
                         .map(|o| o.trim().to_string());
@@ -1033,12 +1100,14 @@ fn cmd_git_audit(args: GitAuditArgs, output: &OutputArgs) -> ExitCode {
                     worktrees.push(serde_json::json!({
                         "path": path.to_string_lossy(),
                         "dirty": dirty,
+                        "status_error": status_error,
                         "ahead_behind": ahead_behind,
                         "upstream_mismatch": upstream_mismatch,
                     }));
                 }
                 let has_issue = worktrees.iter().any(|w| {
                     w["dirty"].as_bool().unwrap_or(false)
+                        || w["status_error"].as_str().is_some()
                         || w["upstream_mismatch"].as_bool().unwrap_or(false)
                         || w["ahead_behind"].as_str().map(|s| s != "0\t0").unwrap_or(false)
                 });
@@ -1097,7 +1166,7 @@ fn cmd_sync(args: SyncArgs, output: &OutputArgs) -> ExitCode {
         } else {
             args.owners.clone()
         };
-        for (slug, t) in discover_remote_repos(&owners, &args.patterns) {
+        for (slug, t) in discover_remote_repos(&owners, &args.patterns, output) {
             if !targets.contains_key(&slug) {
                 missing_remote.push(t);
             } else if let Some(existing) = targets.get_mut(&slug) {
@@ -1107,11 +1176,13 @@ fn cmd_sync(args: SyncArgs, output: &OutputArgs) -> ExitCode {
     }
 
     if targets.is_empty() && missing_remote.is_empty() {
-        eprintln!("No repositories matched.");
-        return ExitCode::from(1);
+        return fail_msg("No repositories matched.", output);
     }
 
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(args.jobs.max(1)).build().unwrap();
+    let pool = match build_thread_pool(args.jobs, output) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
     let local_list: Vec<RepoTarget> = targets.into_values().collect();
 
     let mut results: Vec<serde_json::Value> = pool.install(|| {
@@ -1120,12 +1191,16 @@ fn cmd_sync(args: SyncArgs, output: &OutputArgs) -> ExitCode {
             .map(|t| {
                 let mut wt_results = Vec::new();
                 for path in &t.local_paths {
-                    let dirty = run_cmd("git", &["status", "--porcelain"], Some(path))
-                        .map(|o| !o.trim().is_empty())
-                        .unwrap_or(false);
-                    if dirty {
-                        wt_results.push(serde_json::json!({ "path": path.to_string_lossy(), "status": "skipped-dirty" }));
-                        continue;
+                    match run_cmd("git", &["status", "--porcelain"], Some(path)) {
+                        Ok(o) if !o.trim().is_empty() => {
+                            wt_results.push(serde_json::json!({ "path": path.to_string_lossy(), "status": "skipped-dirty" }));
+                            continue;
+                        }
+                        Err(e) => {
+                            wt_results.push(serde_json::json!({ "path": path.to_string_lossy(), "status": "status-error", "detail": e }));
+                            continue;
+                        }
+                        Ok(_) => {}
                     }
                     if args.dry_run {
                         wt_results.push(serde_json::json!({ "path": path.to_string_lossy(), "status": "would-sync" }));
@@ -1160,7 +1235,12 @@ fn cmd_sync(args: SyncArgs, output: &OutputArgs) -> ExitCode {
                         });
                     }
                     if let Some(parent) = dest.parent() {
-                        let _ = fs::create_dir_all(parent);
+                        if let Err(e) = fs::create_dir_all(parent) {
+                            return serde_json::json!({
+                                "repo": t.slug,
+                                "worktrees": [{ "path": dest.to_string_lossy(), "status": "clone-error", "detail": e.to_string() }]
+                            });
+                        }
                     }
                     let url = format!("https://github.com/{}.git", t.slug);
                     let dest_str = dest.to_string_lossy().into_owned();
@@ -1182,12 +1262,21 @@ fn cmd_sync(args: SyncArgs, output: &OutputArgs) -> ExitCode {
 
     let has_errors = results.iter().any(|r| {
         r["worktrees"].as_array().map(|wts| {
-            wts.iter().any(|w| matches!(w["status"].as_str(), Some("conflict-or-error" | "clone-error")))
+            wts.iter().any(|w| matches!(w["status"].as_str(), Some("conflict-or-error" | "clone-error" | "status-error")))
         }).unwrap_or(false)
     });
 
     if output.resolve() != OutputMode::Table {
-        emit_ok(output, &results);
+        if has_errors {
+            let _ = emit_failure(
+                output.resolve(),
+                ErrorCode::CommandFailed,
+                "one or more repositories failed to sync",
+                output.quiet,
+            );
+        } else {
+            emit_ok(output, &results);
+        }
     } else {
         let c = Colors::new(args.no_color);
         for r in &results {
@@ -1257,7 +1346,38 @@ fn cmd_doctor(output: &OutputArgs) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cmd = Cli::command()
+        .mut_arg("format", |a| a.global(true))
+        .mut_arg("robot", |a| a.global(true))
+        .mut_arg("quiet", |a| a.global(true));
+    let matches = match cmd.try_get_matches() {
+        Ok(m) => m,
+        Err(e) => {
+            use clap::error::ErrorKind;
+            if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
+                let _ = e.print();
+                return ExitCode::SUCCESS;
+            }
+            let args: Vec<String> = env::args().collect();
+            let wants_json = args.iter().any(|a| a == "--robot" || a == "--json")
+                || args.windows(2).any(|w| w[0] == "--format" && w[1] != "table")
+                || args.iter().any(|a| a.starts_with("--format=") && a != "--format=table");
+            let quiet = args.iter().any(|a| a == "--quiet" || a == "-q");
+            if wants_json {
+                let _ = emit_failure(OutputMode::Json, ErrorCode::CommandFailed, &e.to_string(), quiet);
+            } else if !quiet {
+                let _ = e.print();
+            }
+            return ExitCode::from(2);
+        }
+    };
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = e.print();
+            return ExitCode::from(2);
+        }
+    };
     match cli.command {
         Commands::Assess(args) => cmd_assess(args, &cli.output),
         Commands::PrAssess(args) => cmd_pr_assess(args, &cli.output),
@@ -1275,5 +1395,26 @@ fn main() -> ExitCode {
             println!("{}", format_capabilities(&manifest, cli.output.resolve()).unwrap());
             ExitCode::SUCCESS
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discover_local_repos_finds_slash_branch_worktrees() {
+        let tmp = env::temp_dir().join(format!("gh-ops-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let wt = tmp.join("owner").join("repo").join("feat").join("x");
+        fs::create_dir_all(wt.join(".git")).unwrap();
+        // Dot-dirs should be skipped.
+        let hidden = tmp.join("owner").join("repo").join(".hidden").join("y");
+        fs::create_dir_all(hidden.join(".git")).unwrap();
+
+        let repos = discover_local_repos_in(&tmp, &[], &[]);
+        let target = repos.get("owner/repo").expect("owner/repo discovered");
+        assert_eq!(target.local_paths, vec![wt]);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

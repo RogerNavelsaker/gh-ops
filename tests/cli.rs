@@ -107,3 +107,41 @@ fn capabilities_supports_global_format_flags() {
         assert!(!output.stdout.is_empty(), "{args:?}");
     }
 }
+
+#[test]
+fn git_audit_and_sync_empty_match_json_error() {
+    for subcmd in ["git-audit", "sync"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_gh-ops"))
+            .args([subcmd, "--owner", "nonexistent-owner-xyz-999", "--format", "json"])
+            .env("PATH", "/nonexistent")
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{subcmd}");
+        let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(envelope["ok"], false, "{subcmd}");
+    }
+}
+
+#[test]
+fn pr_triage_rejects_invalid_repo_slug() {
+    let out = Command::new(env!("CARGO_BIN_EXE_gh-ops"))
+        .args(["pr-triage", "../evil", "1", "--format", "json"])
+        .env("PATH", "/nonexistent")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(envelope["ok"], false);
+}
+
+#[test]
+fn format_json_after_subcommand() {
+    let out = Command::new(env!("CARGO_BIN_EXE_gh-ops"))
+        .args(["assess", "example/example", "--format", "json"])
+        .env("PATH", "/nonexistent")
+        .output()
+        .unwrap();
+    let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(envelope["ok"], true);
+    assert_eq!(envelope["data"][0]["repo"], "example/example");
+}
