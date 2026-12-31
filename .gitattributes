@@ -2,3 +2,6 @@
 .seeds/templates.jsonl merge=seeds-jsonl
 .seeds/plans.jsonl merge=seeds-jsonl
 .mulch/expertise/*.jsonl merge=union
+.espalier/specs.jsonl merge=espalier-jsonl
+.espalier/plans.jsonl merge=espalier-jsonl
+.espalier/receipts.jsonl merge=espalier-jsonl
